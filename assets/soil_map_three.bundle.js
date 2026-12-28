@@ -3893,7 +3893,7 @@ void main() {
 
         vec3 halfDir = normalize(normalize(uLightDir) + viewDir);
         float spec = pow(max(dot(normal, halfDir), 0.0), 48.0);
-        color += vec3(0.62, 0.88, 1.0) * spec * 0.85;
+        color += vec3(0.62, 0.88, 1.0) * spec * 0.45;
 
         float radial = length(vUv - 0.5) * 2.0;
         float alpha = smoothstep(1.0, 0.62, radial) * uOpacity;

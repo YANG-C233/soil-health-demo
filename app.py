@@ -1128,6 +1128,7 @@ def build_dashboard_payload(
                 continue
             depth_top = _dash_num(row.get("depth_top_cm"))
             depth_bottom = _dash_num(row.get("depth_bottom_cm"))
+            layer_no = _dash_num(row.get("layer_no"))
             if depth_top is not None and depth_bottom is not None:
                 depth_label = f"{int(round(depth_top))}-{int(round(depth_bottom))}"
             else:
@@ -1146,6 +1147,10 @@ def build_dashboard_payload(
                     "date": str(row.get("sampling_date", "") or "")[:10],
                     "depth": depth_label,
                     "depthTop": depth_top,
+                    "depthBottom": depth_bottom,
+                    "layerNo": None if layer_no is None else int(round(layer_no)),
+                    "method": str(row.get("ph_method", "") or ""),
+                    "parent": str(row.get("parent_material", "") or ""),
                     "ph": round(ph, 2),
                     "al": None if al is None else round(al, 1),
                     "health": None if health is None else round(health, 1),
@@ -1227,7 +1232,7 @@ html, body {
   background: radial-gradient(circle, transparent 0%, transparent 58%, rgba(34,211,238,.05) 59%, transparent 60%, transparent 67%, rgba(34,211,238,.04) 68%, transparent 69%);
 }
 .topbar {
-  position: relative; height: 78px; padding: 0 210px 0 26px; display: flex;
+  position: relative; height: 78px; padding: 0 330px 0 26px; display: flex;
   align-items: center; justify-content: space-between; z-index: 6;
 }
 .top-left, .top-right { display: flex; align-items: center; gap: 12px; font-size: 13px; color: #8fb9cd; }
@@ -1418,6 +1423,143 @@ html, body {
 .sm-label { font-size: 10px; color: #749db2; }
 .sm-value { margin-top: 2px; font-family: "Bahnschrift", "Segoe UI", sans-serif; font-size: 19px; font-weight: 700; color: #67e8f9; line-height: 1.15; }
 .sm-value small { margin-left: 2px; font-size: 9px; font-weight: 400; color: #5c8497; }
+.card-head-right { display: flex; align-items: center; gap: 6px; }
+.map-tools { display: flex; align-items: center; gap: 6px; }
+.tool-btn {
+  font-family: inherit; font-size: 10px; letter-spacing: .5px; cursor: pointer;
+  color: #9fe8f5; background: rgba(8,40,56,.78);
+  border: 1px solid rgba(56,189,248,.3); border-radius: 4px;
+  padding: 3px 8px; transition: all .2s;
+}
+.tool-btn:hover { color: #fff; border-color: #22d3ee; box-shadow: 0 0 10px rgba(34,211,238,.35); }
+.float-panel {
+  position: absolute; z-index: 45; display: none; flex-direction: column;
+  overflow: hidden; border-radius: 12px;
+  border: 1px solid rgba(56,189,248,.42);
+  background: linear-gradient(180deg, rgba(7,36,52,.96), rgba(3,16,26,.97));
+  box-shadow: 0 18px 60px rgba(0,0,0,.55), 0 0 30px rgba(0,229,255,.12), inset 0 0 30px rgba(0,180,255,.05);
+  backdrop-filter: blur(10px);
+}
+.float-panel.show { display: flex; }
+.float-head {
+  flex: none; display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 14px; cursor: move; user-select: none;
+  border-bottom: 1px solid rgba(56,189,248,.22);
+  background: rgba(4,26,40,.82);
+}
+.float-title { font-size: 13px; font-weight: 700; color: #a5f3fc; letter-spacing: .6px; }
+.float-close {
+  width: 28px; height: 28px; border-radius: 7px; cursor: pointer;
+  color: #a5f3fc; background: rgba(8,40,56,.78);
+  border: 1px solid rgba(56,189,248,.3); font-size: 18px; line-height: 1;
+}
+.float-close:hover { color: #fff; border-color: #22d3ee; }
+.float-body { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+.float-body.qa-float-body { display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+.float-panel .detail-head { flex-wrap: wrap; align-items: center; }
+.float-panel .detail-metrics { grid-template-columns: repeat(3, 1fr); }
+.float-panel .photo-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+#floatQa { left: 1368px; top: 104px; width: 520px; height: 660px; }
+#floatSite { left: 28px; top: 104px; width: 560px; height: 770px; }
+#floatFilters { left: 600px; top: 100px; width: 760px; height: 500px; }
+#floatMulti { left: 600px; top: 110px; width: 760px; height: 600px; }
+#floatFilters .float-body { display: flex; flex-direction: column; gap: 12px; overflow: auto; }
+.float-body.multi-float-body { display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+.panel-note { color: #6f9cb1; font-size: 11px; line-height: 1.6; }
+.filter-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.filter-group {
+  padding: 10px 12px; border-radius: 8px; background: rgba(4,22,34,.55);
+  border: 1px solid rgba(56,189,248,.16);
+}
+.fg-title { margin-bottom: 8px; font-size: 11px; color: #88b6c9; letter-spacing: .5px; }
+.check-grid { display: flex; flex-wrap: wrap; gap: 6px 12px; max-height: 128px; overflow: auto; }
+.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #c9e8f3; cursor: pointer; }
+.chk input { accent-color: #22d3ee; }
+.filter-group select,
+.filter-group input[type="number"] {
+  width: 100%; background: rgba(2,14,22,.85); color: #cfefff;
+  border: 1px solid rgba(56,189,248,.25); border-radius: 5px; padding: 6px 8px;
+}
+.filter-group select[multiple] { height: 148px; }
+.range-row { display: flex; align-items: center; gap: 8px; font-size: 11px; color: #c9e8f3; }
+.range-row input[type="range"] { flex: 1; accent-color: #22d3ee; }
+.panel-actions { display: flex; gap: 10px; }
+.primary-btn {
+  font-family: inherit; font-weight: 700; cursor: pointer; color: #04121a;
+  background: linear-gradient(180deg, #a5f3fc, #22d3ee);
+  border: 1px solid #67e8f9; border-radius: 6px; padding: 8px 18px;
+}
+.primary-btn:hover { box-shadow: 0 0 16px rgba(34,211,238,.5); }
+.ghost-btn {
+  font-family: inherit; cursor: pointer; color: #9fd0e3;
+  background: rgba(8,40,56,.78); border: 1px solid rgba(56,189,248,.28);
+  border-radius: 6px; padding: 8px 18px;
+}
+.ghost-btn:hover { color: #fff; border-color: #22d3ee; }
+.qa-messages {
+  flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column;
+  gap: 10px; padding-right: 6px;
+}
+.qa-msg {
+  max-width: 88%; padding: 10px 12px; border-radius: 8px;
+  font-size: 12px; line-height: 1.65; overflow-x: auto;
+}
+.qa-msg.user {
+  align-self: flex-end; color: #eaffff; background: rgba(34,211,238,.18);
+  border: 1px solid rgba(34,211,238,.35);
+}
+.qa-msg.assistant {
+  align-self: flex-start; color: #cfefff; background: rgba(5,28,40,.8);
+  border: 1px solid rgba(56,189,248,.2);
+}
+.qa-quick { display: flex; flex-wrap: wrap; gap: 8px; }
+.qa-quick button { font-size: 11px; }
+.qa-form { display: flex; gap: 10px; }
+.qa-form input {
+  flex: 1; min-width: 0; padding: 8px 10px; color: #eaffff;
+  background: rgba(2,14,22,.85); border: 1px solid rgba(56,189,248,.28); border-radius: 6px;
+}
+.qa-form input:focus { outline: none; border-color: #22d3ee; box-shadow: 0 0 12px rgba(34,211,238,.25); }
+.qa-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 10px; }
+.qa-table th, .qa-table td {
+  padding: 4px 7px; text-align: left; white-space: nowrap;
+  border-bottom: 1px solid rgba(56,189,248,.12);
+}
+.qa-table th { color: #7fa9bd; font-weight: 400; }
+.qa-table td { color: #c9e8f3; }
+.detail-head { display: flex; align-items: baseline; gap: 12px; }
+.detail-title { font-family: "Bahnschrift", "Segoe UI", sans-serif; font-size: 26px; font-weight: 700; color: #eaffff; }
+.detail-sub { font-size: 11px; color: #6f9cb1; }
+.site-select {
+  margin-left: auto; padding: 6px 10px; color: #cfefff; background: rgba(2,14,22,.85);
+  border: 1px solid rgba(56,189,248,.25); border-radius: 5px;
+}
+.detail-metrics { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
+.detail-metric {
+  padding: 9px 10px; border-radius: 7px; background: rgba(5,26,38,.62);
+  border: 1px solid rgba(56,189,248,.16);
+}
+.detail-metric .dm-label { font-size: 10px; color: #749db2; }
+.detail-metric .dm-value {
+  margin-top: 3px; font-family: "Bahnschrift", "Segoe UI", sans-serif;
+  font-size: 20px; font-weight: 700; color: #67e8f9;
+}
+.detail-metric .dm-value small { font-size: 9px; color: #5c8497; font-weight: 400; margin-left: 2px; }
+.detail-section-title { margin-top: 4px; font-size: 12px; color: #9fe8f5; font-weight: 700; }
+.photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.photo-card {
+  padding: 6px; border-radius: 8px; background: rgba(4,22,34,.55);
+  border: 1px solid rgba(56,189,248,.16);
+}
+.photo-card img { display: block; width: 100%; border-radius: 5px; }
+.photo-card .photo-name { margin-top: 5px; font-size: 10px; color: #6f9cb1; }
+.multi-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.multi-head select {
+  padding: 6px 10px; color: #cfefff; background: rgba(2,14,22,.85);
+  border: 1px solid rgba(56,189,248,.25); border-radius: 5px;
+}
+#multiTitle { font-size: 14px; color: #a5f3fc; font-weight: 700; letter-spacing: .5px; }
+#multiChart { flex: 1; min-height: 0; width: 100%; }
 .empty { display: flex; align-items: center; justify-content: center; height: 100%; color: #6f9cb1; font-size: 14px; }
 </style>
 </head>
@@ -1464,7 +1606,16 @@ html, body {
         <div class="kpi"><div class="kpi-label">平均健康评分</div><div class="kpi-value" id="kpiHealth">--</div><div class="kpi-unit">分</div></div>
       </div>
       <div class="card map-card">
-        <div class="card-head"><span>海南岛真实地貌与土壤健康三维分布</span><span class="tag">3D TERRAIN</span></div>
+        <div class="card-head">
+          <span>海南岛真实地貌与土壤健康三维分布</span>
+          <span class="map-tools">
+            <button class="tool-btn" data-open-float="filters">筛选</button>
+            <button class="tool-btn" data-open-float="qa">问答</button>
+            <button class="tool-btn" data-open-float="siteDetail">详情</button>
+            <button class="tool-btn" data-open-float="multi">多期</button>
+            <span class="tag">3D TERRAIN</span>
+          </span>
+        </div>
         <div class="map-stage">
           <div id="map3d" class="map-canvas"></div>
           <div id="mapLabels" class="map-labels"></div>
@@ -1490,7 +1641,13 @@ html, body {
     </section>
     <section class="col right">
       <div class="card">
-        <div class="card-head"><span>样点详情</span><span class="tag" id="siteTag">SITE</span></div>
+        <div class="card-head">
+          <span>样点详情</span>
+          <span class="card-head-right">
+            <button class="tool-btn" data-open-float="siteDetail">展开</button>
+            <span class="tag" id="siteTag">SITE</span>
+          </span>
+        </div>
         <div class="site-title" id="siteTitle">请选择样点</div>
         <div class="site-sub" id="siteSub">点击地图上的样点查看详情</div>
         <div class="site-metrics" id="siteMetrics"></div>
@@ -1505,6 +1662,100 @@ html, body {
       </div>
     </section>
   </main>
+  <div id="floatFilters" class="float-panel">
+    <div class="float-head" data-drag-handle="floatFilters" title="拖动标题栏移动">
+      <span class="float-title">筛选条件</span>
+      <button class="float-close" type="button" data-close-float="filters">×</button>
+    </div>
+    <div class="float-body">
+      <div class="filter-grid">
+        <div class="filter-group">
+          <div class="fg-title">区域（可多选）</div>
+          <div id="fRegions" class="check-grid"></div>
+        </div>
+        <div class="filter-group">
+          <div class="fg-title">土地利用</div>
+          <div id="fLanduse" class="check-grid"></div>
+        </div>
+        <div class="filter-group">
+          <div class="fg-title">pH 测定方法</div>
+          <div id="fMethods" class="check-grid"></div>
+        </div>
+        <div class="filter-group">
+          <div class="fg-title">采样时间（可多选，空 = 全部）</div>
+          <select id="fDates" multiple size="8"></select>
+        </div>
+        <div class="filter-group">
+          <div class="fg-title">pH 范围</div>
+          <div class="range-row">
+            <span>下限</span>
+            <input id="fPhMin" type="range" min="3.0" max="8.0" step="0.1" value="3.0" />
+            <span id="fPhMinVal">3.00</span>
+          </div>
+          <div class="range-row" style="margin-top:8px;">
+            <span>上限</span>
+            <input id="fPhMax" type="range" min="3.0" max="8.0" step="0.1" value="8.0" />
+            <span id="fPhMaxVal">8.00</span>
+          </div>
+        </div>
+        <div class="filter-group">
+          <div class="fg-title">深度上限（cm）</div>
+          <div class="range-row">
+            <input id="fDepth" type="range" min="0" max="100" step="10" value="100" />
+            <span id="fDepthVal">100</span>
+          </div>
+          <label class="chk" style="margin-top:10px;">
+            <input id="fLatest" type="checkbox" />
+            <span>仅分析各点位最新一期</span>
+          </label>
+        </div>
+      </div>
+      <div class="panel-actions">
+        <button id="filterApply" class="primary-btn" type="button">应用筛选</button>
+        <button id="filterReset" class="ghost-btn" type="button">重置全部筛选</button>
+      </div>
+      <div class="panel-note">筛选会同步更新 KPI、区域图、pH 分级、年度趋势、3D 地图和样点面板；区域底部标签也可快速切换单个区域。</div>
+    </div>
+  </div>
+  <div id="floatMulti" class="float-panel">
+    <div class="float-head" data-drag-handle="floatMulti" title="拖动标题栏移动">
+      <span class="float-title">多期图表</span>
+      <button class="float-close" type="button" data-close-float="multi">×</button>
+    </div>
+    <div class="float-body multi-float-body">
+      <div class="multi-head">
+        <div id="multiTitle">多期图表</div>
+        <select id="multiMetric">
+          <option value="ph">pH</option>
+          <option value="al">铝饱和度</option>
+          <option value="health">健康评分</option>
+        </select>
+      </div>
+      <div id="multiChart"></div>
+    </div>
+  </div>
+  <div id="floatQa" class="float-panel">
+    <div class="float-head" data-drag-handle="floatQa" title="拖动标题栏移动">
+      <span class="float-title">智能问答</span>
+      <button class="float-close" type="button" data-close-float="qa">×</button>
+    </div>
+    <div class="float-body qa-float-body">
+      <div id="qaMessages" class="qa-messages"></div>
+      <div class="panel-note">本地实时统计问答，基于全库数据。复杂问题可在工作台使用大模型问答。</div>
+      <div id="qaQuick" class="qa-quick"></div>
+      <form id="qaForm" class="qa-form">
+        <input id="qaInput" type="text" autocomplete="off" placeholder="例如：五指山的平均pH是多少 / S0059的详情 / 哪些样点有多期采样时间" />
+        <button class="primary-btn" type="submit">提问</button>
+      </form>
+    </div>
+  </div>
+  <div id="floatSite" class="float-panel">
+    <div class="float-head" data-drag-handle="floatSite" title="拖动标题栏移动">
+      <span class="float-title">样点详情</span>
+      <button class="float-close" type="button" data-close-float="siteDetail">×</button>
+    </div>
+    <div class="float-body" id="siteDetailContent"></div>
+  </div>
 </div>
 <script>
 (function () {
@@ -1528,30 +1779,48 @@ html, body {
 
   var records = (DATA.records || []).filter(function (r) { return r && r.site; });
   records.forEach(function (r) { r.region = norm(r.region); });
+  var PHOTOS = DATA.photos || {};
+  var esc = function (s) {
+    return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  };
 
-  var siteMap = new Map();
-  records.forEach(function (r) {
-    if (!siteMap.has(r.site)) siteMap.set(r.site, { site: r.site, region: r.region, lon: 0, lat: 0, rows: [] });
-    siteMap.get(r.site).rows.push(r);
-  });
-  var sites = Array.from(siteMap.values()).map(function (s) {
-    s.lon = mean(s.rows.map(function (r) { return r.lon; }));
-    s.lat = mean(s.rows.map(function (r) { return r.lat; }));
-    s.ph = mean(s.rows.map(function (r) { return r.ph; }));
-    s.al = mean(s.rows.map(function (r) { return r.al; }));
-    s.health = mean(s.rows.map(function (r) { return r.health; }));
-    s.cec = mean(s.rows.map(function (r) { return r.cec; }));
-    s.soc = mean(s.rows.map(function (r) { return r.soc; }));
-    s.exAl = mean(s.rows.map(function (r) { return r.exAl; }));
-    s.records = s.rows.length;
-    s.dates = uniq(s.rows.map(function (r) { return r.date; }).filter(Boolean)).sort();
-    s.latest = s.dates.length ? s.dates[s.dates.length - 1] : '';
-    return s;
-  });
+  function aggregateSites(recs) {
+    var siteMap = new Map();
+    recs.forEach(function (r) {
+      if (!siteMap.has(r.site)) siteMap.set(r.site, { site: r.site, region: r.region, lon: 0, lat: 0, rows: [] });
+      siteMap.get(r.site).rows.push(r);
+    });
+    return Array.from(siteMap.values()).map(function (s) {
+      s.lon = mean(s.rows.map(function (r) { return r.lon; }));
+      s.lat = mean(s.rows.map(function (r) { return r.lat; }));
+      s.ph = mean(s.rows.map(function (r) { return r.ph; }));
+      s.al = mean(s.rows.map(function (r) { return r.al; }));
+      s.health = mean(s.rows.map(function (r) { return r.health; }));
+      s.cec = mean(s.rows.map(function (r) { return r.cec; }));
+      s.soc = mean(s.rows.map(function (r) { return r.soc; }));
+      s.exAl = mean(s.rows.map(function (r) { return r.exAl; }));
+      s.records = s.rows.length;
+      s.dates = uniq(s.rows.map(function (r) { return r.date; }).filter(Boolean)).sort();
+      s.latest = s.dates.length ? s.dates[s.dates.length - 1] : '';
+      return s;
+    });
+  }
+
+  var sites = aggregateSites(records);
   var siteById = new Map(sites.map(function (s) { return [s.site, s]; }));
   var regions = uniq(records.map(function (r) { return r.region; }).filter(Boolean)).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+  var allDates = uniq(records.map(function (r) { return r.date; }).filter(Boolean)).sort();
+  var allLanduse = uniq(records.map(function (r) { return r.landuse; }).filter(Boolean)).sort();
+  var allMethods = uniq(records.map(function (r) { return r.method; }).filter(Boolean)).sort();
 
-  var state = { region: null, site: null };
+  var defaultFilters = function () {
+    return { regions: [], landuse: [], methods: [], dates: [], latestOnly: false, phMin: 3.0, phMax: 8.0, depthMax: 100 };
+  };
+  var state = { region: null, site: null, filters: defaultFilters() };
+  var chartMulti = null;
+  var floatZ = 50;
   if (sites.length) {
     var initial = sites.slice().sort(function (a, b) {
       return (b.dates.length - a.dates.length) || ((a.ph || 9) - (b.ph || 9));
@@ -1559,8 +1828,629 @@ html, body {
     state.site = initial.site;
   }
 
-  var filteredRecords = function () { return state.region ? records.filter(function (r) { return r.region === state.region; }) : records; };
-  var filteredSites = function () { return state.region ? sites.filter(function (s) { return s.region === state.region; }) : sites; };
+  var activeRecords = records;
+  var filteredRecords = function () { return activeRecords; };
+  var filteredSites = function () { return sites; };
+
+  function applyFilters() {
+    var f = state.filters;
+    var list = records.filter(function (r) {
+      if (f.regions.length && f.regions.indexOf(r.region) < 0) return false;
+      if (f.landuse.length && f.landuse.indexOf(r.landuse) < 0) return false;
+      if (f.methods.length && f.methods.indexOf(r.method) < 0) return false;
+      if (f.dates.length && f.dates.indexOf(r.date) < 0) return false;
+      if (r.ph !== null && r.ph !== undefined && (r.ph < f.phMin || r.ph > f.phMax)) return false;
+      if (r.depthTop !== null && r.depthTop !== undefined && r.depthTop > f.depthMax) return false;
+      return true;
+    });
+    if (f.latestOnly) {
+      var latest = {};
+      list.forEach(function (r) {
+        if (!latest[r.site] || (r.date || '') > latest[r.site]) latest[r.site] = r.date || '';
+      });
+      list = list.filter(function (r) { return (r.date || '') === latest[r.site]; });
+    }
+    activeRecords = list;
+    sites = aggregateSites(list);
+    siteById = new Map(sites.map(function (s) { return [s.site, s]; }));
+    state.region = f.regions.length === 1 ? f.regions[0] : null;
+    if (!state.site || !siteById.has(state.site)) {
+      var pick = sites.slice().sort(function (a, b) { return (b.health || 0) - (a.health || 0); })[0];
+      state.site = pick ? pick.site : null;
+    }
+    renderAll();
+    syncFilterPanel();
+  }
+
+  function makeChecks(id, values, selected) {
+    var el = $(id);
+    if (!el) return;
+    el.innerHTML = values.map(function (v) {
+      var checked = selected.indexOf(v) >= 0 ? ' checked' : '';
+      return '<label class="chk"><input type="checkbox" value="' + esc(v) + '"' + checked +
+        '><span>' + esc(v) + '</span></label>';
+    }).join('');
+  }
+
+  function syncFilterPanel() {
+    var f = state.filters;
+    if (!$('fRegions')) return;
+    makeChecks('fRegions', regions, f.regions);
+    makeChecks('fLanduse', allLanduse, f.landuse);
+    makeChecks('fMethods', allMethods, f.methods);
+    var dateSelect = $('fDates');
+    if (dateSelect) {
+      dateSelect.innerHTML = allDates.map(function (d) {
+        var selected = f.dates.indexOf(d) >= 0 ? ' selected' : '';
+        return '<option value="' + esc(d) + '"' + selected + '>' + esc(d) + '</option>';
+      }).join('');
+    }
+    if ($('fPhMin')) {
+      $('fPhMin').value = String(f.phMin);
+      $('fPhMax').value = String(f.phMax);
+      $('fPhMinVal').textContent = Number(f.phMin).toFixed(2);
+      $('fPhMaxVal').textContent = Number(f.phMax).toFixed(2);
+      $('fDepth').value = String(f.depthMax);
+      $('fDepthVal').textContent = String(f.depthMax);
+      $('fLatest').checked = Boolean(f.latestOnly);
+    }
+  }
+
+  function readFilterPanel() {
+    var checked = function (id) {
+      return Array.prototype.slice.call(document.querySelectorAll('#' + id + ' input:checked')).map(function (i) {
+        return i.value;
+      });
+    };
+    var dateSelect = $('fDates');
+    var dates = dateSelect ? Array.prototype.slice.call(dateSelect.options).filter(function (o) {
+      return o.selected;
+    }).map(function (o) { return o.value; }) : [];
+    var phMin = parseFloat($('fPhMin').value);
+    var phMax = parseFloat($('fPhMax').value);
+    if (!isFinite(phMin)) phMin = 3.0;
+    if (!isFinite(phMax)) phMax = 8.0;
+    if (phMin > phMax) {
+      var tmp = phMin;
+      phMin = phMax;
+      phMax = tmp;
+    }
+    var depthMax = parseFloat($('fDepth').value);
+    if (!isFinite(depthMax)) depthMax = 100;
+    return {
+      regions: checked('fRegions'),
+      landuse: checked('fLanduse'),
+      methods: checked('fMethods'),
+      dates: dates,
+      latestOnly: Boolean($('fLatest') && $('fLatest').checked),
+      phMin: phMin,
+      phMax: phMax,
+      depthMax: depthMax
+    };
+  }
+
+  function buildFilterPanel() {
+    if (!$('filterApply')) return;
+    ['fPhMin', 'fPhMax', 'fDepth'].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.addEventListener('input', function () {
+        if (id === 'fPhMin' && $('fPhMinVal')) $('fPhMinVal').textContent = Number(el.value).toFixed(2);
+        if (id === 'fPhMax' && $('fPhMaxVal')) $('fPhMaxVal').textContent = Number(el.value).toFixed(2);
+        if (id === 'fDepth' && $('fDepthVal')) $('fDepthVal').textContent = el.value;
+      });
+    });
+    $('filterApply').addEventListener('click', function () {
+      state.filters = readFilterPanel();
+      applyFilters();
+      closeFloat('filters');
+    });
+    $('filterReset').addEventListener('click', function () {
+      state.filters = defaultFilters();
+      applyFilters();
+      closeFloat('filters');
+    });
+    syncFilterPanel();
+  }
+
+  var qaHistory = [];
+  var qaPanelReady = false;
+  var qaQuickQuestions = [
+    "数据库总体酸度情况怎么样",
+    "哪些样点有多期采样时间",
+    "铝饱和度超过20%的样点有哪些",
+    "pH低于4.5怎么改良"
+  ];
+
+  function metricInfo(key) {
+    var map = {
+      ph: { label: "pH", unit: "", field: "ph", digits: 2 },
+      al: { label: "铝饱和度", unit: "%", field: "al", digits: 1 },
+      health: { label: "健康评分", unit: "分", field: "health", digits: 1 },
+      cec: { label: "CEC", unit: "cmol/kg", field: "cec", digits: 2 },
+      soc: { label: "有机碳", unit: "g/kg", field: "soc", digits: 1 },
+      exAl: { label: "交换性 Al", unit: "cmol/kg", field: "exAl", digits: 2 }
+    };
+    return map[key] || { label: key, unit: "", field: key, digits: 1 };
+  }
+
+  function parseQaMetric(q) {
+    var s = String(q || "").toLowerCase();
+    if (s.indexOf("ph") >= 0) return "ph";
+    if (q.indexOf("铝饱和") >= 0 || q.indexOf("铝毒") >= 0) return "al";
+    if (q.indexOf("健康") >= 0) return "health";
+    if (q.indexOf("有机碳") >= 0) return "soc";
+    if (s.indexOf("cec") >= 0) return "cec";
+    if (q.indexOf("交换性") >= 0) return "exAl";
+    return null;
+  }
+
+  function qaTable(rows, cols, limit) {
+    var maxRows = limit || 20;
+    var head = "<tr>" + cols.map(function (c) { return "<th>" + esc(c.label) + "</th>"; }).join("") + "</tr>";
+    var body = rows.slice(0, maxRows).map(function (r) {
+      return "<tr>" + cols.map(function (c) {
+        var v = r[c.key];
+        var text;
+        if (v === null || v === undefined || v === "") {
+          text = "--";
+        } else if (c.digits !== undefined && !isNaN(Number(v)) && String(v).trim() !== "") {
+          text = Number(v).toFixed(c.digits);
+        } else {
+          text = String(v);
+        }
+        return "<td>" + esc(text) + "</td>";
+      }).join("") + "</tr>";
+    }).join("");
+    var more = rows.length > maxRows ? '<div class="panel-note">仅显示前 ' + maxRows + ' 条，共 ' + rows.length + ' 条。</div>' : "";
+    return '<table class="qa-table">' + head + body + "</table>" + more;
+  }
+
+  function questionScope(q) {
+    var regs = regions.filter(function (r) { return q.indexOf(r) >= 0; });
+    var lus = allLanduse.filter(function (lu) { return q.indexOf(lu) >= 0; });
+    var sub = records.filter(function (r) {
+      return (!regs.length || regs.indexOf(r.region) >= 0) && (!lus.length || lus.indexOf(r.landuse) >= 0);
+    });
+    var notes = [];
+    if (regs.length) notes.push("区域=" + regs.join("、"));
+    if (lus.length) notes.push("土地利用=" + lus.join("、"));
+    return {
+      records: sub,
+      regions: regs,
+      landuse: lus,
+      scopeLabel: notes.length ? notes.join("，") : "全库"
+    };
+  }
+
+  function qaAnswer(question) {
+    var q = String(question || "").trim();
+    if (!q) return "请输入您想查询的土壤问题。";
+    var scope = questionScope(q);
+    var qMetric = parseQaMetric(q);
+
+    if (/多期|不同采样时间|时间变化|趋势|变化趋势|多时间/.test(q)) {
+      var bySite = new Map();
+      records.forEach(function (r) {
+        if (!bySite.has(r.site)) bySite.set(r.site, []);
+        bySite.get(r.site).push(r);
+      });
+      var multi = [];
+      bySite.forEach(function (rows, sid) {
+        var dates = uniq(rows.map(function (r) { return r.date; }).filter(Boolean)).sort();
+        if (dates.length > 1) {
+          var sorted = rows.slice().sort(function (a, b) { return String(a.date || "").localeCompare(String(b.date || "")); });
+          multi.push({
+            site: sid,
+            dates: dates.length,
+            first: dates[0],
+            last: dates[dates.length - 1],
+            firstPh: sorted[0].ph,
+            lastPh: sorted[sorted.length - 1].ph,
+            delta: sorted[sorted.length - 1].ph - sorted[0].ph
+          });
+        }
+      });
+      if (!multi.length) return "当前数据库中每个样点只有 1 个采样时间，尚未形成多期时间序列。";
+      multi.sort(function (a, b) { return (b.dates - a.dates) || a.site.localeCompare(b.site); });
+      var maxDates = Math.max.apply(null, multi.map(function (m) { return m.dates; }));
+      return "<b>当前库中共有 " + multi.length + " 个样点包含多期采样时间，最多 " + maxDates + " 期。</b>" +
+        qaTable(multi, [
+          { key: "site", label: "样点" }, { key: "dates", label: "期数" },
+          { key: "first", label: "首期" }, { key: "last", label: "末期" },
+          { key: "firstPh", label: "首期 pH", digits: 2 }, { key: "lastPh", label: "末期 pH", digits: 2 },
+          { key: "delta", label: "pH 变化", digits: 2 }
+        ], 30);
+    }
+
+    var siteMatch = q.match(/[sS](\d{3,5})/);
+    if (siteMatch) {
+      var sid = "S" + String(parseInt(siteMatch[1], 10)).padStart(4, "0");
+      var rows = records.filter(function (r) { return r.site === sid; });
+      if (!rows.length) return "数据库中没有找到样点 <b>" + esc(sid) + "</b>。";
+      rows.sort(function (a, b) {
+        return (String(a.date || "").localeCompare(String(b.date || ""))) ||
+          ((a.depthTop || 0) - (b.depthTop || 0));
+      });
+      var dates = uniq(rows.map(function (r) { return r.date; }).filter(Boolean)).sort();
+      var first = rows[0];
+      return "<b>样点 " + esc(sid) + "</b>（" + esc(first.region) + " · " + esc(first.landuse) +
+        " · 母质：" + esc(first.parent) + "）<br>" +
+        "- 采样期数：" + dates.length + " 期（" + esc(dates.join("、")) + "）<br>" +
+        "- 记录数：" + rows.length + " 条<br>" +
+        "- pH 均值：" + fmt(mean(rows.map(function (r) { return r.ph; })), 2) +
+        "；铝饱和度均值：" + fmt(mean(rows.map(function (r) { return r.al; })), 1) + "%<br>" +
+        "- 健康评分：" + fmt(mean(rows.map(function (r) { return r.health; })), 1) +
+        "；CEC：" + fmt(mean(rows.map(function (r) { return r.cec; })), 2) + " cmol/kg" +
+        qaTable(rows, [
+          { key: "date", label: "采样日期" }, { key: "depth", label: "深度 cm" },
+          { key: "ph", label: "pH", digits: 2 }, { key: "method", label: "方法" },
+          { key: "al", label: "铝饱和 %", digits: 1 }, { key: "health", label: "健康评分", digits: 1 }
+        ], 30);
+    }
+
+    if (/改良|治理|建议|石灰|怎么调理|措施/.test(q)) {
+      var target = scope.records.length ? scope.records : records;
+      var meanPh = mean(target.map(function (r) { return r.ph; }));
+      var meanAl = mean(target.map(function (r) { return r.al; }));
+      var highAl = target.filter(function (r) { return r.al !== null && r.al > 23.5; }).length;
+      var lowPh = target.filter(function (r) { return r.ph !== null && r.ph < 4.5; }).length;
+      return "<b>" + esc(scope.scopeLabel) + "酸化治理与改良建议</b>（记录 " + target.length + " 条）<br>" +
+        "- 当前均值：pH " + fmt(meanPh, 2) + "，铝饱和度 " + fmt(meanAl, 1) + "%；pH < 4.5 记录 " + lowPh +
+        " 条，铝饱和度 > 23.5% 记录 " + highAl + " 条。<br>" +
+        "- 优先治理 pH < 4.5 或铝饱和度 > 23.5% 的表土样点。<br>" +
+        "- 施用农用石灰或白云石粉，配合有机肥、生物炭或秸秆还田，提升交换性钙镁并降低交换性铝。<br>" +
+        "- 酸性缺磷地块采用磷肥条施/穴施，选择耐铝作物品种并配套深松改土。<br>" +
+        "- 治理后按 1–2 年周期复测表层 pH、交换性 Al 与铝饱和度。";
+    }
+
+    var numMatch = q.match(/(\d+(?:\.\d+)?)/);
+    if (numMatch && qMetric && /高于|超过|大于|>|低于|小于|不足|</.test(q)) {
+      var val = parseFloat(numMatch[1]);
+      var isGt = /高于|超过|大于|>/.test(q);
+      var info = metricInfo(qMetric);
+      var hit = scope.records.filter(function (r) {
+        var v = r[info.field];
+        return v !== null && v !== undefined && (isGt ? v > val : v < val);
+      });
+      if (!hit.length) {
+        return "当前筛选条件下没有找到 " + info.label + (isGt ? " > " : " < ") + val + info.unit + " 的记录。";
+      }
+      hit.sort(function (a, b) {
+        return isGt ? (b[info.field] - a[info.field]) : (a[info.field] - b[info.field]);
+      });
+      return "在<b>" + esc(scope.scopeLabel) + "</b>中，<b>" + info.label + (isGt ? " > " : " < ") +
+        val + info.unit + "</b> 的记录有 <b>" + hit.length + "</b> 条，涉及 <b>" +
+        uniq(hit.map(function (r) { return r.site; })).length + "</b> 个样点。" +
+        qaTable(hit, [
+          { key: "site", label: "样点" }, { key: "date", label: "采样日期" },
+          { key: "region", label: "区域" }, { key: "landuse", label: "土地利用" },
+          { key: "depth", label: "深度 cm" }, { key: "ph", label: "pH", digits: 2 },
+          { key: "al", label: "铝饱和 %", digits: 1 }, { key: "health", label: "健康评分", digits: 1 }
+        ], 30);
+    }
+
+    if (qMetric && /平均|均值|多少/.test(q) && (scope.regions.length || scope.landuse.length)) {
+      var info2 = metricInfo(qMetric);
+      var target2 = scope.records.length ? scope.records : records;
+      return "在<b>" + esc(scope.scopeLabel) + "</b>中，" + info2.label + "平均值为 <b>" +
+        fmt(mean(target2.map(function (r) { return r[info2.field]; })), info2.digits) + info2.unit +
+        "</b>（记录 " + target2.length + " 条，样点 " +
+        uniq(target2.map(function (r) { return r.site; })).length + " 个）。";
+    }
+
+    if (/哪个区域|哪个土地利用|对比|排名|最高|最低|平均|均值|汇总/.test(q)) {
+      var groupCol = scope.landuse.length ? "landuse" : "region";
+      var metricKey = qMetric || "ph";
+      var info3 = metricInfo(metricKey);
+      var target3 = scope.records.length ? scope.records : records;
+      var groups = {};
+      target3.forEach(function (r) {
+        var k = r[groupCol] || "未知";
+        if (!groups[k]) groups[k] = { rows: [] };
+        groups[k].rows.push(r);
+      });
+      var ranked = Object.keys(groups).map(function (k) {
+        var g = groups[k];
+        return {
+          name: k,
+          sites: uniq(g.rows.map(function (r) { return r.site; })).length,
+          records: g.rows.length,
+          ph: mean(g.rows.map(function (r) { return r.ph; })),
+          al: mean(g.rows.map(function (r) { return r.al; })),
+          health: mean(g.rows.map(function (r) { return r.health; })),
+          value: mean(g.rows.map(function (r) { return r[info3.field]; }))
+        };
+      });
+      if (!ranked.length) return "当前筛选条件下没有可统计的数据。";
+      var ascending = /最低|最小/.test(q);
+      ranked.sort(function (a, b) { return ascending ? (a.value - b.value) : (b.value - a.value); });
+      var top = ranked[0];
+      return "按 <b>" + (groupCol === "region" ? "区域" : "土地利用") + "</b> 统计，<b>" +
+        info3.label + "</b>均值" + (ascending ? "最低" : "最高") + "的是 <b>" + esc(top.name) +
+        "</b>（" + fmt(top.value, info3.digits) + info3.unit + "）。" +
+        qaTable(ranked, [
+          { key: "name", label: groupCol === "region" ? "区域" : "土地利用" },
+          { key: "sites", label: "样点" }, { key: "records", label: "记录" },
+          { key: "ph", label: "平均 pH", digits: 2 }, { key: "al", label: "平均铝饱和 %", digits: 1 },
+          { key: "health", label: "平均健康评分", digits: 1 },
+          { key: "value", label: info3.label + "均值", digits: info3.digits }
+        ], 30);
+    }
+
+    if (/总体|总览|概况|现状|多少|风险|酸/.test(q)) {
+      var target4 = scope.records.length ? scope.records : records;
+      var lowRatio = target4.length ? target4.filter(function (r) { return r.ph < 5.0; }).length / target4.length * 100 : 0;
+      return "<b>" + esc(scope.scopeLabel) + "土壤健康总体概况</b><br>" +
+        "- 记录数：" + target4.length + " 条，样点数：" +
+        uniq(target4.map(function (r) { return r.site; })).length + " 个<br>" +
+        "- 平均 pH：" + fmt(mean(target4.map(function (r) { return r.ph; })), 2) +
+        "，pH < 5.0 的记录占比：" + fmt(lowRatio, 1) + "%<br>" +
+        "- 平均铝饱和度：" + fmt(mean(target4.map(function (r) { return r.al; })), 1) +
+        "%，铝饱和度 > 23.5% 的高风险记录：" +
+        target4.filter(function (r) { return r.al !== null && r.al > 23.5; }).length + " 条<br>" +
+        "- 平均健康评分：" + fmt(mean(target4.map(function (r) { return r.health; })), 1);
+    }
+
+    return "我可以回答以下类型的问题：<br>" +
+      "- 数据库总体酸度情况怎么样<br>" +
+      "- 五指山的平均 pH 是多少 / 哪个区域健康评分最高<br>" +
+      "- pH 低于 4.5 的样点有哪些 / 铝饱和度超过 20% 的样点<br>" +
+      "- S0059 的详细信息 / 哪些样点有多期采样时间<br>" +
+      "- pH 低于 4.5 怎么改良";
+  }
+
+  function renderQaMessages() {
+    var box = $("qaMessages");
+    if (!box) return;
+    box.innerHTML = qaHistory.map(function (m) {
+      return '<div class="qa-msg ' + m.role + '">' + m.html + "</div>";
+    }).join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function qaAdd(role, html) {
+    qaHistory.push({ role: role, html: html });
+    renderQaMessages();
+  }
+
+  function askQa(question) {
+    var q = String(question || "").trim();
+    if (!q) return;
+    qaAdd("user", esc(q));
+    qaAdd("assistant", qaAnswer(q));
+  }
+
+  function setupQaPanel() {
+    if (qaPanelReady || !$("qaForm")) return;
+    qaPanelReady = true;
+    if (!qaHistory.length) {
+      qaHistory.push({
+        role: "assistant",
+        html: "<b>智能问答已就绪</b><br>可以查询总体概况、区域均值、阈值样点、样点详情、多期样点和改良建议。"
+      });
+    }
+    $("qaQuick").innerHTML = qaQuickQuestions.map(function (q) {
+      return '<button type="button" class="tool-btn" data-q="' + esc(q) + '">' + esc(q) + "</button>";
+    }).join("");
+    Array.prototype.forEach.call($("qaQuick").querySelectorAll("button"), function (btn) {
+      btn.addEventListener("click", function () { askQa(btn.getAttribute("data-q")); });
+    });
+    $("qaForm").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var input = $("qaInput");
+      if (!input) return;
+      askQa(input.value);
+      input.value = "";
+    });
+    renderQaMessages();
+  }
+
+  function renderSiteDetailPanel() {
+    var box = $("siteDetailContent");
+    if (!box) return;
+    var s = siteById.get(state.site);
+    if (!s) {
+      box.innerHTML = '<div class="empty" style="height:420px;">当前筛选条件下没有样点</div>';
+      return;
+    }
+    var rows = s.rows.slice().sort(function (a, b) {
+      return String(a.date || "").localeCompare(String(b.date || "")) ||
+        ((a.depthTop || 0) - (b.depthTop || 0));
+    });
+    var first = rows[0] || {};
+    var metrics = [
+      ["pH", fmt(s.ph, 2), ""],
+      ["铝饱和度", fmt(s.al, 1), "%"],
+      ["健康评分", fmt(s.health, 1), "分"],
+      ["CEC", fmt(s.cec, 2), "cmol/kg"],
+      ["有机碳", fmt(s.soc, 1), "g/kg"],
+      ["交换性 Al", fmt(s.exAl, 2), "cmol/kg"]
+    ];
+    var photos = PHOTOS[s.site] || [];
+    var siteOptions = sites.slice().sort(function (a, b) {
+      return a.site.localeCompare(b.site);
+    }).map(function (x) {
+      return '<option value="' + esc(x.site) + '"' + (x.site === s.site ? " selected" : "") +
+        ">" + esc(x.site) + " · " + esc(x.region) + "</option>";
+    }).join("");
+    var html = '<div class="detail-head"><div class="detail-title">' + esc(s.site) + "</div>" +
+      '<div class="detail-sub">' + esc(s.region) + " · " + esc(first.landuse || "") +
+      " · 母质：" + esc(first.parent || "-") + " · 采样 " + s.records + " 条 / " +
+      s.dates.length + " 期 · 最新 " + esc(s.latest || "-") + "</div>" +
+      '<select id="siteDetailSelect" class="site-select">' + siteOptions + "</select></div>" +
+      '<div class="detail-metrics">' + metrics.map(function (it) {
+        return '<div class="detail-metric"><div class="dm-label">' + it[0] +
+          '</div><div class="dm-value">' + it[1] +
+          (it[2] ? "<small>" + it[2] + "</small>" : "") + "</div></div>";
+      }).join("") + "</div>" +
+      '<div class="detail-section-title">航拍影像</div>';
+    if (photos.length) {
+      html += '<div class="photo-grid">' + photos.map(function (uri, idx) {
+        return '<div class="photo-card"><img src="' + uri + '" alt="航拍图" />' +
+          '<div class="photo-name">' + esc(s.site) + " 航拍图 " + (idx + 1) + "</div></div>";
+      }).join("") + "</div>";
+    } else {
+      html += '<div class="panel-note">该样点暂无已入库的航拍照片。</div>';
+    }
+    html += '<div class="detail-section-title">采样记录</div>' + qaTable(rows, [
+      { key: "date", label: "采样日期" }, { key: "depth", label: "深度 cm" },
+      { key: "method", label: "pH 方法" }, { key: "ph", label: "pH", digits: 2 },
+      { key: "al", label: "铝饱和 %", digits: 1 }, { key: "cec", label: "CEC", digits: 2 },
+      { key: "health", label: "健康评分", digits: 1 }
+    ], 30);
+    box.innerHTML = html;
+    var siteSelect = $("siteDetailSelect");
+    if (siteSelect) {
+      siteSelect.addEventListener("change", function () { selectSite(siteSelect.value); });
+    }
+  }
+
+  function renderMultiChart() {
+    var chartEl = $("multiChart");
+    var title = $("multiTitle");
+    if (!chartEl) return;
+    var s = siteById.get(state.site);
+    if (!s) {
+      if (chartMulti) chartMulti.clear();
+      if (title) title.textContent = "多期图表 · 未选择样点";
+      return;
+    }
+    if (!chartMulti) chartMulti = echarts.init(chartEl);
+    var metricEl = $("multiMetric");
+    var metric = metricEl ? metricEl.value : "ph";
+    var info = metricInfo(metric);
+    var byDate = new Map();
+    s.rows.forEach(function (r) {
+      if (!r.date) return;
+      if (!byDate.has(r.date)) byDate.set(r.date, []);
+      byDate.get(r.date).push(r);
+    });
+    var dates = Array.from(byDate.keys()).sort();
+    var values = dates.map(function (d) {
+      var v = mean(byDate.get(d).map(function (r) { return r[metric]; }));
+      return v === null ? null : +v.toFixed(info.digits);
+    });
+    if (title) title.textContent = s.site + " 多期变化 · " + info.label;
+    chartMulti.resize();
+    if (!dates.length) {
+      chartMulti.clear();
+      chartMulti.setOption({
+        title: { text: "暂无采样时间数据", left: "center", top: "middle", textStyle: { color: "#6f9cb1", fontSize: 12 } }
+      });
+      return;
+    }
+    var yAxis = {
+      type: "value", name: info.label,
+      nameTextStyle: { color: "#5f8ca3", fontSize: 9 },
+      axisLabel: axisLabel, splitLine: splitLine, axisLine: { show: false }
+    };
+    if (metric === "ph") { yAxis.min = 3.8; yAxis.max = 7.2; }
+    if (metric === "al") { yAxis.min = 0; yAxis.max = 60; }
+    if (metric === "health") { yAxis.min = 0; yAxis.max = 100; }
+    chartMulti.setOption({
+      tooltip: Object.assign(tooltipBase(), { trigger: "axis" }),
+      grid: { left: 54, right: 30, top: 40, bottom: 38 },
+      xAxis: {
+        type: "category", boundaryGap: false, data: dates,
+        axisLabel: { color: "#7fa9bd", fontSize: 10, rotate: dates.length > 8 ? 25 : 0 },
+        axisLine: axisLine, axisTick: { show: false }
+      },
+      yAxis: yAxis,
+      series: [{
+        name: info.label, type: "line", smooth: true, symbol: "circle", symbolSize: 6, data: values,
+        lineStyle: { width: 2, color: "#22d3ee", shadowBlur: 10, shadowColor: "rgba(34,211,238,.6)" },
+        itemStyle: { color: "#67e8f9" },
+        areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: "rgba(34,211,238,.28)" }, { offset: 1, color: "rgba(34,211,238,0)" }]) }
+      }]
+    }, true);
+  }
+
+  function bringFloatToFront(el) {
+    floatZ = Math.min(58, floatZ + 1);
+    el.style.zIndex = String(floatZ);
+  }
+
+  var floatIds = { qa: "floatQa", siteDetail: "floatSite", filters: "floatFilters", multi: "floatMulti" };
+
+  function openFloat(name) {
+    var el = $(floatIds[name] || "");
+    if (!el) return;
+    el.classList.add("show");
+    bringFloatToFront(el);
+    if (name === "qa") {
+      setupQaPanel();
+      renderQaMessages();
+      setTimeout(function () { if ($("qaInput")) $("qaInput").focus(); }, 50);
+    }
+    if (name === "siteDetail") renderSiteDetailPanel();
+    if (name === "filters") syncFilterPanel();
+    if (name === "multi") setTimeout(renderMultiChart, 60);
+  }
+
+  function closeFloat(name) {
+    var el = $(floatIds[name] || "");
+    if (el) el.classList.remove("show");
+  }
+
+  function makeDraggable(panelId) {
+    var panel = $(panelId);
+    if (!panel) return;
+    var handle = panel.querySelector("[data-drag-handle]");
+    if (!handle) return;
+    panel.addEventListener("pointerdown", function () { bringFloatToFront(panel); });
+    handle.addEventListener("pointerdown", function (ev) {
+      if (ev.target.closest("button")) return;
+      var stage = $("stage");
+      if (!stage) return;
+      var stageRect = stage.getBoundingClientRect();
+      var scale = stageRect.width / 1920 || 1;
+      var rect = panel.getBoundingClientRect();
+      var startX = ev.clientX;
+      var startY = ev.clientY;
+      var startLeft = (rect.left - stageRect.left) / scale;
+      var startTop = (rect.top - stageRect.top) / scale;
+      bringFloatToFront(panel);
+      try { handle.setPointerCapture(ev.pointerId); } catch (e) {}
+      function move(e) {
+        var left = startLeft + (e.clientX - startX) / scale;
+        var top = startTop + (e.clientY - startY) / scale;
+        left = Math.max(0, Math.min(1920 - panel.offsetWidth, left));
+        top = Math.max(0, Math.min(1080 - panel.offsetHeight, top));
+        panel.style.left = left + "px";
+        panel.style.top = top + "px";
+      }
+      function up() {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+        try { handle.releasePointerCapture(ev.pointerId); } catch (e) {}
+      }
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+      ev.preventDefault();
+    });
+  }
+
+  function setupPanelEvents() {
+    Array.prototype.forEach.call(document.querySelectorAll("[data-open-float]"), function (btn) {
+      btn.addEventListener("click", function () { openFloat(btn.getAttribute("data-open-float")); });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-close-float]"), function (btn) {
+      btn.addEventListener("click", function () { closeFloat(btn.getAttribute("data-close-float")); });
+    });
+    makeDraggable("floatQa");
+    makeDraggable("floatSite");
+    makeDraggable("floatFilters");
+    makeDraggable("floatMulti");
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      Object.keys(floatIds).forEach(function (name) { closeFloat(name); });
+    });
+    var metricSelect = $("multiMetric");
+    if (metricSelect) metricSelect.addEventListener("change", function () { renderMultiChart(); });
+  }
 
   var phClass = function (ph) {
     if (ph === null || ph === undefined || isNaN(Number(ph))) return { name: '未知', color: '#64748b' };
@@ -1895,9 +2785,11 @@ html, body {
   }
 
   function renderTabs() {
-    var html = ['<button data-reg="" class="' + (state.region ? '' : 'active') + '">全部</button>'];
+    var selected = state.filters.regions;
+    var html = ['<button data-reg="" class="' + (selected.length === 0 ? 'active' : '') + '">全部</button>'];
     regions.forEach(function (r) {
-      html.push('<button data-reg="' + r + '" class="' + (state.region === r ? 'active' : '') + '">' + r + '</button>');
+      var active = selected.length === 1 && selected[0] === r;
+      html.push('<button data-reg="' + r + '" class="' + (active ? 'active' : '') + '">' + r + '</button>');
     });
     $('regionTabs').innerHTML = html.join('');
     Array.prototype.forEach.call($('regionTabs').querySelectorAll('button'), function (btn) {
@@ -1907,12 +2799,8 @@ html, body {
 
   function setRegion(reg) {
     state.region = reg || null;
-    var list = filteredSites();
-    if (!state.site || !list.some(function (s) { return s.site === state.site; })) {
-      var pick = list.slice().sort(function (a, b) { return (b.health || 0) - (a.health || 0); })[0];
-      state.site = pick ? pick.site : null;
-    }
-    renderAll();
+    state.filters.regions = reg ? [reg] : [];
+    applyFilters();
   }
 
   function selectSite(id) {
@@ -1931,6 +2819,12 @@ html, body {
     renderProfile();
     renderRadar();
     renderTabs();
+    var floatFilters = $("floatFilters");
+    if (floatFilters && floatFilters.classList.contains("show")) syncFilterPanel();
+    var floatMulti = $("floatMulti");
+    if (floatMulti && floatMulti.classList.contains("show")) setTimeout(renderMultiChart, 30);
+    var floatSite = $("floatSite");
+    if (floatSite && floatSite.classList.contains("show")) renderSiteDetailPanel();
   }
 
   chartRegion.on('click', function (p) { setRegion(p.name); });
@@ -1952,6 +2846,9 @@ html, body {
   window.addEventListener('resize', fit);
   fit();
 
+  buildFilterPanel();
+  setupPanelEvents();
+  setupQaPanel();
   renderAll();
 })();
 </script>
@@ -1979,19 +2876,27 @@ _DASHBOARD_STREAMLIT_CSS = """
     height: 100vh !important; width: 100vw !important;
     max-width: 100vw !important; padding: 0 !important; overflow: hidden !important;
 }
-.st-key-dash_exit {
-    position: fixed !important; top: 14px !important; right: 18px !important;
+.st-key-dash_nav {
+    position: fixed !important; top: 12px !important; right: 18px !important;
     width: auto !important; max-width: none !important;
     z-index: 999999 !important;
+    gap: 6px !important;
 }
-.st-key-dash_exit button {
+.st-key-dash_nav button {
     background: rgba(3, 22, 32, .88) !important;
     color: #a5f3fc !important;
-    border: 1px solid rgba(34, 211, 238, .55) !important;
+    border: 1px solid rgba(34, 211, 238, .4) !important;
     border-radius: 8px !important;
     padding: 5px 12px !important;
     font-size: 12px !important;
-    box-shadow: 0 0 14px rgba(34, 211, 238, .25) !important;
+    min-height: 0 !important;
+    box-shadow: 0 0 14px rgba(34, 211, 238, .18) !important;
+}
+.st-key-dash_nav_dashboard button {
+    background: linear-gradient(180deg, rgba(34, 211, 238, .28), rgba(14, 116, 144, .35)) !important;
+    color: #ffffff !important;
+    border-color: #67e8f9 !important;
+    box-shadow: 0 0 16px rgba(34, 211, 238, .45), inset 0 0 12px rgba(34, 211, 238, .2) !important;
 }
 </style>
 """
@@ -1999,6 +2904,28 @@ _DASHBOARD_STREAMLIT_CSS = """
 
 def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str = "") -> None:
     payload = build_dashboard_payload(df, username, motto)
+    photos: dict[str, list[str]] = {}
+    try:
+        if df is not None and not df.empty:
+            for sid in sorted({str(x) for x in df["site_id"].dropna().unique()}):
+                uris: list[str] = []
+                for photo_path in find_site_photos(sid, PHOTO_DIR)[:4]:
+                    try:
+                        uris.append(
+                            encode_photo_data_uri(
+                                str(photo_path),
+                                photo_path.stat().st_mtime,
+                                max_w=560,
+                                max_h=420,
+                            )
+                        )
+                    except Exception:
+                        pass
+                if uris:
+                    photos[sid] = uris
+    except Exception:
+        photos = {}
+    payload["photos"] = photos
     try:
         geo = load_hainan_geojson()
     except Exception:
@@ -2041,9 +2968,14 @@ def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str 
         .replace("__COAST_TEX__", coast_uri)
     )
     st.markdown(_DASHBOARD_STREAMLIT_CSS, unsafe_allow_html=True)
-    with st.container(key="dash_exit"):
-        if st.button("← 返回工作台", key="dash_exit_btn", width="content"):
+    with st.container(key="dash_nav", horizontal=True, gap="small", wrap=False):
+        st.button("总览大屏", key="dash_nav_dashboard", type="primary", width="content")
+        if st.button("工作台", key="dash_nav_workbench", width="content"):
             st.session_state["view_mode"] = "workbench"
+            st.rerun()
+        if st.button("数据管理", key="dash_nav_data", width="content"):
+            st.session_state["view_mode"] = "workbench"
+            st.session_state["scroll_to"] = "data_management"
             st.rerun()
     components.html(html_doc, height=1080, scrolling=False)
 
@@ -2912,6 +3844,7 @@ def render_auth_page() -> None:
                         st.error("用户名或密码错误，或账号已停用。")
                     else:
                         st.session_state["current_user"] = user
+                        st.session_state["view_mode"] = "dashboard"
                         st.session_state["is_admin"] = user.get("role") in ("admin", "reviewer")
                         st.session_state["flash_msg"] = (
                             f"欢迎回来，{user['username']}（{user['role']}）。"
@@ -2974,7 +3907,7 @@ all_sampling_dates = sorted(
     [d for d in df["sampling_date"].dropna().astype(str).unique().tolist() if d.strip()]
 )
 
-st.session_state.setdefault("view_mode", "workbench")
+st.session_state.setdefault("view_mode", "dashboard")
 if st.session_state.get("view_mode") == "dashboard":
     render_dashboard_page(df, current_username, current_motto)
     st.stop()
@@ -3117,6 +4050,17 @@ with st.sidebar:
         else:
             st.caption("🔒 当前为普通浏览/采集模式")
             st.caption("审核入库需审核员/管理员或输入审核密码")
+
+# ---------- 顶部导航 ----------
+with st.container(key="main_nav", horizontal=True, gap="small", wrap=False):
+    if st.button("🖥️ 总览大屏", key="main_nav_dashboard", width="content"):
+        st.session_state["view_mode"] = "dashboard"
+        st.rerun()
+    st.button("🧰 工作台", key="main_nav_workbench", type="primary", width="content")
+    if st.button("📥 数据管理", key="main_nav_data", width="content"):
+        st.session_state["scroll_to"] = "data_management"
+        st.rerun()
+st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
 
 # ---------- 顶部标题与用户座右铭 ----------
 st.title("热带酸性土壤健康专项数据库 v2026.1")
@@ -3818,6 +4762,7 @@ with st.container(border=True):
     )
 
 # ---------- 底部两栏：录入新数据 | 暂存区审核与入库 ----------
+st.markdown('<div id="data-management-anchor"></div>', unsafe_allow_html=True)
 st.divider()
 col_entry, col_audit = st.columns([1.2, 1.0], gap="medium")
 
@@ -4008,3 +4953,30 @@ with col_audit:
                         cleared = clear_staging_photos()
                         st.session_state["flash_msg"] = f"暂存区已驳回清空，并删除 {cleared} 张暂存照片。"
                         st.rerun()
+
+
+if st.session_state.pop("scroll_to", None) == "data_management":
+    components.html(
+        """
+        <script>
+        (function () {
+          var tries = 0;
+          var timer = setInterval(function () {
+            try {
+              var doc = window.parent.document;
+              var el = doc.getElementById("data-management-anchor");
+              if (el) {
+                el.scrollIntoView({ behavior: "smooth", block: "start" });
+                clearInterval(timer);
+              }
+            } catch (e) {
+              clearInterval(timer);
+            }
+            if (++tries > 50) clearInterval(timer);
+          }, 150);
+        })();
+        </script>
+        """,
+        height=1,
+        scrolling=False,
+    )
