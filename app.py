@@ -1,14 +1,18 @@
 import os
 import re
 import io
+import csv
 import json
+import math
 import hmac
 import html
 import base64
 import shutil
+import hashlib
+import secrets
 import urllib.request
-import urllib.error
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import plotly.express as px
@@ -35,6 +39,8 @@ PENDING_PHOTO_PATH = Path("data/staging/pending_photos.csv")
 STAGING_PHOTO_DIR = Path("data/staging/photos")
 AUDIT_PATH = Path("data/audit_log.csv")
 PHOTO_DIR = Path("data/photos")
+USERS_PATH = Path("data/users.csv")
+HAINAN_GEOJSON_PATH = Path("data/hainan.geojson")
 
 LOGO_CANDIDATES = [
     Path("data/logo.png"),
@@ -50,10 +56,41 @@ STAGING_PATH.parent.mkdir(parents=True, exist_ok=True)
 STAGING_PHOTO_DIR.mkdir(parents=True, exist_ok=True)
 AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
 PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+USERS_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
+WMO_CODE_MAP = {
+    0: "晴朗",
+    1: "大部晴朗",
+    2: "多云",
+    3: "阴天",
+    45: "雾",
+    48: "沉积霜雾",
+    51: "轻度毛毛雨",
+    53: "中度毛毛雨",
+    55: "浓毛毛雨",
+    61: "小雨",
+    63: "中雨",
+    65: "大雨",
+    66: "轻度冻雨",
+    67: "强冻雨",
+    71: "小雪",
+    73: "中雪",
+    75: "大雪",
+    77: "米雪",
+    80: "小阵雨",
+    81: "中阵雨",
+    82: "强阵雨",
+    85: "小阵雪",
+    86: "大阵雪",
+    95: "雷阵雨",
+    96: "雷阵雨伴小冰雹",
+    99: "强雷雨伴冰雹",
+}
 
+
+# ---------- 基础配置与安全 ----------
 def get_logo_path() -> Optional[Path]:
     for p in LOGO_CANDIDATES:
         if p.exists():
@@ -92,6 +129,151 @@ def get_llm_config() -> dict[str, str]:
     return cfg
 
 
+# ---------- 用户系统 ----------
+USER_FIELDS = ["username", "password_hash", "salt", "role", "motto", "created_at", "status"]
+
+
+def hash_password(password: str, salt: str) -> str:
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        str(password).encode("utf-8"),
+        str(salt).encode("utf-8"),
+        120_000,
+    )
+    return dk.hex()
+
+
+def load_users() -> list[dict[str, str]]:
+    if not USERS_PATH.exists():
+        return []
+    rows: list[dict[str, str]] = []
+    with USERS_PATH.open("r", newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            if r.get("username"):
+                rows.append({k: str(r.get(k, "") or "") for k in USER_FIELDS})
+    return rows
+
+
+def save_users(rows: list[dict[str, str]]) -> None:
+    with USERS_PATH.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=USER_FIELDS)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k, "") for k in USER_FIELDS})
+
+
+def ensure_users_file() -> None:
+    if not USERS_PATH.exists():
+        salt = secrets.token_hex(16)
+        pwd_hash = hash_password(get_admin_password(), salt)
+        with USERS_PATH.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=USER_FIELDS)
+            writer.writeheader()
+            writer.writerow({
+                "username": "admin",
+                "password_hash": pwd_hash,
+                "salt": salt,
+                "role": "admin",
+                "motto": "守护热带土壤健康",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "status": "active",
+            })
+        return
+
+    rows = load_users()
+    has_admin_role = any(str(r.get("role", "")).lower() == "admin" for r in rows)
+    if not has_admin_role:
+        salt = secrets.token_hex(16)
+        pwd_hash = hash_password(get_admin_password(), salt)
+        rows.append({
+            "username": "admin",
+            "password_hash": pwd_hash,
+            "salt": salt,
+            "role": "admin",
+            "motto": "守护热带土壤健康",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "active",
+        })
+    save_users(rows)
+
+
+def find_user(username: str) -> Optional[dict[str, str]]:
+    uname = str(username).strip().lower()
+    for r in load_users():
+        if str(r.get("username", "")).strip().lower() == uname:
+            return r
+    return None
+
+
+def verify_user(username: str, password: str) -> Optional[dict[str, str]]:
+    user = find_user(username)
+    if not user:
+        return None
+    if str(user.get("status", "active")).lower() != "active":
+        return None
+    salt = str(user.get("salt", ""))
+    expected = str(user.get("password_hash", ""))
+    actual = hash_password(password, salt)
+    if hmac.compare_digest(actual, expected):
+        return user
+    return None
+
+
+def register_user(username: str, password: str, role: str = "member", motto: str = "") -> tuple[bool, str]:
+    uname = str(username).strip()
+    if len(uname) < 3:
+        return False, "用户名至少 3 个字符。"
+    if len(str(password)) < 6:
+        return False, "密码至少 6 个字符。"
+    if find_user(uname) is not None:
+        return False, "该用户名已存在。"
+
+    salt = secrets.token_hex(16)
+    pwd_hash = hash_password(password, salt)
+    rows = load_users()
+    rows.append({
+        "username": uname,
+        "password_hash": pwd_hash,
+        "salt": salt,
+        "role": role,
+        "motto": str(motto).strip()[:80],
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "status": "active",
+    })
+    save_users(rows)
+    return True, "注册成功，请登录。"
+
+
+def update_user_profile(old_username: str, new_username: str, new_motto: str) -> tuple[bool, str, Optional[dict[str, str]]]:
+    old_uname = str(old_username).strip()
+    new_uname = str(new_username).strip()
+    motto_clean = str(new_motto).strip()[:80]
+
+    if len(new_uname) < 3:
+        return False, "用户名至少 3 个字符。", None
+
+    rows = load_users()
+    target_idx = None
+    for i, r in enumerate(rows):
+        if str(r.get("username", "")).strip().lower() == old_uname.lower():
+            target_idx = i
+            break
+
+    if target_idx is None:
+        return False, "未找到当前用户记录。", None
+
+    for i, r in enumerate(rows):
+        if i != target_idx and str(r.get("username", "")).strip().lower() == new_uname.lower():
+            return False, f"用户名 `{new_uname}` 已被占用，请换一个。", None
+
+    rows[target_idx]["username"] = new_uname
+    rows[target_idx]["motto"] = motto_clean
+    save_users(rows)
+    return True, "资料已更新。", rows[target_idx]
+
+
+# ---------- 数据模型与工具 ----------
 @st.cache_data
 def load_data() -> pd.DataFrame:
     return pd.read_parquet(DATA_PATH)
@@ -117,38 +299,57 @@ def compute_health_score(ph_val: float, al_sat_val: float) -> float:
     return round(float(np.clip(health, 0, 100)), 1)
 
 
-def find_site_photos(site_id: str, directory: Path = PHOTO_DIR) -> list[Path]:
+def find_site_photos(
+    site_id: str,
+    directory: Path = PHOTO_DIR,
+    sampling_date: Optional[str] = None,
+) -> list[Path]:
     if not directory.exists():
         return []
     sid = str(site_id).strip().lower()
-    photos: list[Path] = []
+    date_digits = re.sub(r"\D", "", str(sampling_date or "").strip())
+    exact_photos: list[Path] = []
+    generic_photos: list[Path] = []
+
     for p in sorted(directory.iterdir()):
         if not p.is_file() or p.suffix.lower() not in ALLOWED_PHOTO_EXT:
             continue
         stem = p.stem.lower()
-        if stem == sid or stem.startswith(sid + "_") or stem.startswith(sid + "-"):
-            photos.append(p)
-    return photos
+        if not (stem == sid or stem.startswith(sid + "_") or stem.startswith(sid + "-")):
+            continue
+        if date_digits and date_digits in re.sub(r"\D", "", stem):
+            exact_photos.append(p)
+        else:
+            generic_photos.append(p)
+    return exact_photos + generic_photos
 
 
-def get_unique_photo_path(site_id: str, ext: str) -> Path:
-    sid = re.sub(r"[^\w\-]", "_", str(site_id).strip())
+def get_unique_photo_path(site_id: str, ext: str, sampling_date: Optional[str] = None) -> Path:
+    base_sid = re.sub(r"[^\w\-]", "_", str(site_id).strip())
+    if sampling_date:
+        date_tag = re.sub(r"\D", "", str(sampling_date).strip())
+        if date_tag:
+            base_sid = f"{base_sid}_{date_tag}"
     ext = ext.lower() if ext.lower() in ALLOWED_PHOTO_EXT else ".jpg"
 
     def exists_in_any(name: str) -> bool:
         return (STAGING_PHOTO_DIR / name).exists() or (PHOTO_DIR / name).exists()
 
-    base = f"{sid}{ext}"
+    base = f"{base_sid}{ext}"
     if not exists_in_any(base):
         return STAGING_PHOTO_DIR / base
 
     i = 1
-    while exists_in_any(f"{sid}_{i}{ext}"):
+    while exists_in_any(f"{base_sid}_{i}{ext}"):
         i += 1
-    return STAGING_PHOTO_DIR / f"{sid}_{i}{ext}"
+    return STAGING_PHOTO_DIR / f"{base_sid}_{i}{ext}"
 
 
-def stage_uploaded_photos(site_id: str, uploaded_files: list[Any]) -> tuple[list[Path], list[str]]:
+def stage_uploaded_photos(
+    site_id: str,
+    uploaded_files: list[Any],
+    sampling_date: Optional[str] = None,
+) -> tuple[list[Path], list[str]]:
     saved_paths: list[Path] = []
     saved_names: list[str] = []
     if not uploaded_files:
@@ -160,21 +361,28 @@ def stage_uploaded_photos(site_id: str, uploaded_files: list[Any]) -> tuple[list
         ext = Path(uf.name).suffix.lower()
         if ext not in ALLOWED_PHOTO_EXT:
             ext = ".jpg"
-        target = get_unique_photo_path(site_id, ext)
+        target = get_unique_photo_path(site_id, ext, sampling_date=sampling_date)
         target.write_bytes(uf.getvalue())
         saved_paths.append(target)
         saved_names.append(target.name)
     return saved_paths, saved_names
 
 
-def append_pending_photos(site_id: str, photo_names: list[str]) -> None:
+def append_pending_photos(
+    site_id: str,
+    photo_names: list[str],
+    submitted_by: str,
+    sampling_date: Optional[str] = None,
+) -> None:
     if not photo_names:
         return
     rows = [
         {
             "upload_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "site_id": str(site_id),
+            "sampling_date": str(sampling_date or ""),
             "photo_file": name,
+            "submitted_by": submitted_by,
             "status": "待审核",
         }
         for name in photo_names
@@ -272,30 +480,55 @@ def hex_to_rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {a:.2f})"
 
 
-def perceived_luminance(fg_hex: str, fg_alpha: float, bg1_hex: str, bg2_hex: str) -> float:
+def blend_rgb(
+    fg_hex: str,
+    fg_alpha: float,
+    bg_hex: str,
+    bg_alpha: float,
+    canvas_top_hex: str,
+    canvas_bottom_hex: str,
+) -> tuple[int, int, int]:
     fr, fg, fb = hex_to_rgb(fg_hex)
-    b1r, b1g, b1b = hex_to_rgb(bg1_hex)
-    b2r, b2g, b2b = hex_to_rgb(bg2_hex)
-    br = (b1r + b2r) / 2
-    bg = (b1g + b2g) / 2
-    bb = (b1b + b2b) / 2
-    a = max(0.0, min(1.0, float(fg_alpha)))
-    r = fr * a + br * (1 - a)
-    g = fg * a + bg * (1 - a)
-    b = fb * a + bb * (1 - a)
+    br, bg, bb = hex_to_rgb(bg_hex)
+    cr1, cg1, cb1 = hex_to_rgb(canvas_top_hex)
+    cr2, cg2, cb2 = hex_to_rgb(canvas_bottom_hex)
+    cr, cg, cb = (cr1 + cr2) / 2, (cg1 + cg2) / 2, (cb1 + cb2) / 2
+
+    a_bg = max(0.0, min(1.0, float(bg_alpha)))
+    r1 = br * a_bg + cr * (1 - a_bg)
+    g1 = bg * a_bg + cg * (1 - a_bg)
+    b1 = bb * a_bg + cb * (1 - a_bg)
+
+    a_fg = max(0.0, min(1.0, float(fg_alpha)))
+    r = fr * a_fg + r1 * (1 - a_fg)
+    g = fg * a_fg + g1 * (1 - a_fg)
+    b = fb * a_fg + b1 * (1 - a_fg)
+    return int(round(r)), int(round(g)), int(round(b))
+
+
+def rgb_luminance(rgb: tuple[int, int, int]) -> float:
+    r, g, b = rgb
     return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
 
 
+def contrast_text_color(lum: float, text_mode: str) -> str:
+    if text_mode == "强制深色文字":
+        return "#111827"
+    if text_mode == "强制浅色文字":
+        return "#f8fafc"
+    return "#111827" if lum > 0.52 else "#f8fafc"
+
+
 THEME_DEFAULTS = {
-    "bg_color": "#ffffff",
-    "bg_alpha": 1.0,
-    "canvas_top": "#e9f4e4",
-    "canvas_bottom": "#f7f1e6",
-    "sidebar_color": "#ffffff",
-    "sidebar_alpha": 1.0,
-    "card_color": "#ffffff",
-    "card_alpha": 0.95,
-    "glass_blur": 4,
+    "bg_color": "#071923",
+    "bg_alpha": 0.88,
+    "canvas_top": "#04131c",
+    "canvas_bottom": "#0b2c3d",
+    "sidebar_color": "#071e2b",
+    "sidebar_alpha": 0.86,
+    "card_color": "#0b2534",
+    "card_alpha": 0.78,
+    "glass_blur": 10,
     "text_mode": "自动（按亮度）",
 }
 
@@ -327,15 +560,15 @@ def apply_theme_preset(name: str) -> None:
         st.session_state["card_alpha"] = 0.72
         st.session_state["glass_blur"] = 8
         st.session_state["text_mode"] = "自动（按亮度）"
-    elif name == "深色半透明":
-        st.session_state["bg_color"] = "#11161b"
-        st.session_state["bg_alpha"] = 0.78
-        st.session_state["canvas_top"] = "#0a0d10"
-        st.session_state["canvas_bottom"] = "#1d2b20"
-        st.session_state["sidebar_color"] = "#1a2026"
+    elif name == "深色科技大屏":
+        st.session_state["bg_color"] = "#071923"
+        st.session_state["bg_alpha"] = 0.88
+        st.session_state["canvas_top"] = "#04131c"
+        st.session_state["canvas_bottom"] = "#0b2c3d"
+        st.session_state["sidebar_color"] = "#071e2b"
         st.session_state["sidebar_alpha"] = 0.86
-        st.session_state["card_color"] = "#222a31"
-        st.session_state["card_alpha"] = 0.82
+        st.session_state["card_color"] = "#0b2534"
+        st.session_state["card_alpha"] = 0.78
         st.session_state["glass_blur"] = 10
         st.session_state["text_mode"] = "自动（按亮度）"
     elif name == "暖土半透明":
@@ -351,9 +584,1473 @@ def apply_theme_preset(name: str) -> None:
         st.session_state["text_mode"] = "自动（按亮度）"
 
 
+# ---------- 天气接口 ----------
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_site_weather(lat: float, lon: float) -> Optional[dict[str, Any]]:
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat:.4f}&longitude={lon:.4f}"
+        "&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
+        "pressure_msl,surface_pressure,wind_speed_10m,wind_direction_10m,"
+        "weather_code,precipitation"
+        "&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,weather_code"
+        "&forecast_days=2&timezone=Asia%2FShanghai"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "SoilHealthDB/2026"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+# ---------- 海南 3D 地图 GeoJSON ----------
+def build_fallback_hainan_geojson() -> dict[str, Any]:
+    """断网或在线 GeoJSON 不可用时的内置简化海南分块 GeoJSON"""
+    blocks = [
+        ("海口市", 110.15, 19.75, 0.35, 0.28),
+        ("文昌市", 110.75, 19.60, 0.35, 0.32),
+        ("琼海市", 110.45, 19.20, 0.30, 0.25),
+        ("万宁市", 110.35, 18.80, 0.25, 0.25),
+        ("陵水县", 109.95, 18.55, 0.22, 0.22),
+        ("三亚市", 109.45, 18.28, 0.30, 0.22),
+        ("乐东县", 109.15, 18.55, 0.25, 0.28),
+        ("东方市", 108.75, 19.00, 0.22, 0.30),
+        ("昌江县", 109.05, 19.30, 0.25, 0.25),
+        ("儋州市", 109.55, 19.50, 0.35, 0.30),
+        ("临高县", 109.75, 19.85, 0.22, 0.20),
+        ("澄迈县", 110.00, 19.65, 0.25, 0.25),
+        ("定安县", 110.25, 19.35, 0.22, 0.22),
+        ("屯昌县", 110.00, 19.25, 0.20, 0.20),
+        ("白沙县", 109.45, 19.15, 0.25, 0.25),
+        ("琼中县", 109.85, 19.00, 0.25, 0.25),
+        ("五指山市", 109.55, 18.80, 0.22, 0.22),
+        ("保亭县", 109.70, 18.55, 0.20, 0.18),
+    ]
+    features = []
+    for name, cx, cy, dx, dy in blocks:
+        ring = [
+            [cx - dx, cy - dy],
+            [cx + dx, cy - dy],
+            [cx + dx, cy + dy],
+            [cx - dx, cy + dy],
+            [cx - dx, cy - dy],
+        ]
+        features.append({
+            "type": "Feature",
+            "properties": {"name": name},
+            "geometry": {"type": "Polygon", "coordinates": [ring]},
+        })
+    return {"type": "FeatureCollection", "features": features}
+def load_hainan_geojson() -> dict[str, Any]:
+    def valid_multi_city(data: Any) -> bool:
+        if not isinstance(data, dict):
+            return False
+        feats = data.get("features") or []
+        if len(feats) < 5:
+            return False
+        names = [str((f.get("properties") or {}).get("name", "")) for f in feats]
+        # 至少包含几个海南市县名，避免被省级单多边形缓存顶替
+        keywords = ("海口", "三亚", "儋州", "五指山", "琼海", "文昌", "东方", "保亭", "琼中")
+        hit = sum(1 for nm in names if any(k in nm for k in keywords))
+        return hit >= 3
+
+    if HAINAN_GEOJSON_PATH.exists() and HAINAN_GEOJSON_PATH.stat().st_size > 100:
+        try:
+            cached = json.loads(HAINAN_GEOJSON_PATH.read_text(encoding="utf-8"))
+            if valid_multi_city(cached):
+                return cached
+        except Exception:
+            pass
+
+    url = "https://geo.datav.aliyun.com/areas_v3/bound/460000_full.json"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "SoilHealthDB/2026"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if valid_multi_city(data):
+            filtered = []
+            for f in data["features"]:
+                nm = str((f.get("properties") or {}).get("name", ""))
+                if "三沙" in nm:
+                    continue
+                filtered.append(f)
+            if len(filtered) >= 5:
+                data["features"] = filtered
+                HAINAN_GEOJSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+                HAINAN_GEOJSON_PATH.write_text(
+                    json.dumps(data, ensure_ascii=False), encoding="utf-8"
+                )
+                return data
+    except Exception:
+        pass
+
+    return build_fallback_hainan_geojson() 
+
+
+def normalize_region_name(name: str) -> str:
+    s = str(name or "").strip()
+    for suffix in (
+        "黎族苗族自治县",
+        "黎族自治县",
+        "苗族自治县",
+        "市",
+        "县",
+        "区",
+    ):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return s
+
+
+def build_region_stats_for_3d(df: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    if df is None or df.empty:
+        return {}
+    stats: dict[str, dict[str, Any]] = {}
+    for reg, grp in df.groupby("region"):
+        key = normalize_region_name(str(reg))
+        stats[key] = {
+            "region": str(reg),
+            "records": int(len(grp)),
+            "sites": int(grp["site_id"].nunique()),
+            "ph_mean": round(float(grp["ph"].mean()), 2) if len(grp) else 0,
+            "al_sat_mean": round(float(grp["al_sat"].mean()), 1) if len(grp) else 0,
+            "health_mean": round(float(grp["health_score"].mean()), 1) if len(grp) else 0,
+        }
+    return stats
+
+_LOGIN_MAP_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: radial-gradient(1200px 700px at 50% 42%, #07374a 0%, #041a27 46%, #020a10 100%);
+  font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+  color: #d7f3ff;
+}
+#login-map {
+  position: relative; width: 100%; height: 100%; overflow: hidden;
+  border-radius: 12px; border: 1px solid rgba(56,189,248,.28);
+  box-shadow: 0 0 32px rgba(0,229,255,.12), inset 0 0 50px rgba(0,180,255,.08);
+  background: radial-gradient(900px 560px at 50% 52%, #073447 0%, #041722 48%, #020a10 100%);
+}
+#map3d { position: absolute; inset: 0; }
+.map-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 3; }
+.region-label {
+  position: absolute; transform: translate(-50%,-100%);
+  padding: 4px 8px; border-radius: 4px; white-space: nowrap;
+  background: rgba(2,18,28,.82); border: 1px solid rgba(34,211,238,.45);
+  color: #c9f0ff; font-size: 12px; line-height: 1.2;
+  box-shadow: 0 0 12px rgba(34,211,238,.25), inset 0 0 8px rgba(34,211,238,.12);
+  pointer-events: auto; cursor: pointer; transition: opacity .2s, border-color .2s;
+}
+.region-label .rl-dot, .site-label .rl-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  margin-right: 5px; vertical-align: 1px; box-shadow: 0 0 6px currentColor;
+}
+.region-label .rl-name { font-weight: 700; letter-spacing: 1px; }
+.region-label .rl-val { margin-left: 6px; color: #7fe7f7; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+.region-label::after {
+  content: ""; position: absolute; left: 50%; top: 100%; width: 1px; height: 16px;
+  background: linear-gradient(180deg, rgba(34,211,238,.8), rgba(34,211,238,0));
+  transform: translateX(-50%);
+}
+.region-label.active { border-color: #67e8f9; color: #fff; box-shadow: 0 0 18px rgba(34,211,238,.55); }
+.region-label.dim { opacity: .35; }
+.site-label {
+  position: absolute; transform: translate(-50%,-100%);
+  padding: 4px 8px; border-radius: 4px; white-space: nowrap;
+  background: rgba(2,16,26,.92); border: 1px solid #67e8f9; color: #eaffff;
+  font-size: 11px; box-shadow: 0 0 14px rgba(34,211,238,.5);
+}
+.site-label::after {
+  content: ""; position: absolute; left: 50%; top: 100%; width: 1px; height: 14px;
+  background: linear-gradient(180deg, #67e8f9, rgba(34,211,238,0));
+  transform: translateX(-50%);
+}
+.site-label .rl-val { margin-left: 6px; color: #7fe7f7; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+.site-hover {
+  position: absolute; width: 20px; height: 20px; margin: -10px 0 0 -10px;
+  border-radius: 50%; border: 1px solid rgba(103,232,249,.9);
+  box-shadow: 0 0 12px rgba(34,211,238,.8), inset 0 0 8px rgba(34,211,238,.4);
+  display: none; pointer-events: none;
+}
+.map-tip {
+  position: absolute; display: none; z-index: 5; pointer-events: none;
+  padding: 9px 11px; border-radius: 6px; white-space: nowrap;
+  background: rgba(2,16,26,.95); border: 1px solid rgba(34,211,238,.45);
+  box-shadow: 0 0 18px rgba(34,211,238,.2); font-size: 11px; color: #cfefff;
+  transform: translate(-50%,-115%);
+}
+.map-tip .tip-title { color: #a5f3fc; font-weight: 700; font-size: 12px; margin-bottom: 3px; }
+.map-tip .tip-title span { color: #7c9fb2; font-weight: 400; font-size: 10px; margin-left: 4px; }
+.map-tip .tip-row { display: flex; justify-content: space-between; gap: 18px; line-height: 1.65; }
+.map-tip .tip-row b { color: #7fa9bd; font-weight: 400; }
+.map-stats {
+  position: absolute; top: 14px; left: 14px; z-index: 6;
+  padding: 10px 12px; border-radius: 8px;
+  background: linear-gradient(145deg, rgba(4,30,46,.88), rgba(6,52,78,.76));
+  border: 1px solid rgba(34,211,238,.4);
+  box-shadow: 0 0 20px rgba(0,229,255,.16), inset 0 0 14px rgba(34,211,238,.08);
+  backdrop-filter: blur(8px); font-size: 11px; color: #b9dce9;
+}
+.map-stats .ms-title { font-size: 13px; font-weight: 700; color: #a5f3fc; letter-spacing: 1px; margin-bottom: 5px; }
+.map-stats .ms-sub { color: #6f9cb1; font-size: 10px; margin-bottom: 7px; }
+.map-stats .ms-row { display: flex; justify-content: space-between; gap: 24px; line-height: 1.7; }
+.map-stats .ms-row b { color: #7fa9bd; font-weight: 400; }
+.map-stats .ms-row span { color: #67e8f9; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+.map-controls {
+  position: absolute; top: 14px; right: 14px; z-index: 7;
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; border-radius: 6px;
+  background: rgba(2,16,26,.72); border: 1px solid rgba(56,189,248,.22);
+  font-size: 10px; color: #8fb9cd; pointer-events: auto;
+}
+.map-controls .mc-label { letter-spacing: 1px; color: #7fa9bd; }
+.map-controls input[type="range"] { width: 86px; height: 14px; margin: 0; accent-color: #22d3ee; cursor: pointer; }
+.map-controls .mc-value { width: 30px; text-align: right; color: #a5f3fc; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+.map-controls button {
+  font-family: inherit; font-size: 10px; cursor: pointer;
+  color: #a5f3fc; background: rgba(8,40,56,.78);
+  border: 1px solid rgba(56,189,248,.32); border-radius: 4px;
+  padding: 3px 8px; transition: all .2s;
+}
+.map-controls button:hover { color: #fff; border-color: #22d3ee; box-shadow: 0 0 10px rgba(34,211,238,.35); }
+.map-controls button.paused { color: #04121a; background: #67e8f9; border-color: #67e8f9; }
+.map-legend {
+  position: absolute; left: 14px; bottom: 14px; z-index: 6;
+  display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid rgba(56,189,248,.2); background: rgba(2,16,26,.72);
+  font-size: 10px; color: #8fb9cd;
+}
+.lg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+.map-hint {
+  position: absolute; right: 14px; bottom: 14px; z-index: 6;
+  padding: 4px 8px; border-radius: 4px; font-size: 10px; color: #5f8498;
+  background: rgba(2,16,26,.55); border: 1px solid rgba(56,189,248,.14);
+}
+.empty { display: flex; align-items: center; justify-content: center; height: 100%; color: #6f9cb1; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="login-map">
+  <div id="map3d"></div>
+  <div id="mapLabels" class="map-labels"></div>
+  <div id="mapTip" class="map-tip"></div>
+  <div class="map-stats">
+    <div class="ms-title">海南岛全岛</div>
+    <div class="ms-sub">真实地貌 · 土壤健康</div>
+    <div class="ms-row"><b>样点数量</b><span>__STAT_SITES__ 个</span></div>
+    <div class="ms-row"><b>记录条数</b><span>__STAT_RECORDS__ 条</span></div>
+    <div class="ms-row"><b>平均 pH</b><span>__STAT_PH__</span></div>
+    <div class="ms-row"><b>平均铝饱和度</b><span>__STAT_AL__%</span></div>
+    <div class="ms-row"><b>平均健康评分</b><span>__STAT_HEALTH__</span></div>
+  </div>
+  <div class="map-controls" id="mapControls">
+    <span class="mc-label">旋转速度</span>
+    <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="17" />
+    <span class="mc-value" id="rotateSpeedVal">17%</span>
+    <button id="rotateToggle" type="button">暂停</button>
+  </div>
+  <div class="map-legend">
+    <span><i class="lg-dot" style="background:#ff5266"></i>pH&lt;4.5</span>
+    <span><i class="lg-dot" style="background:#ffb03a"></i>4.5-5.0</span>
+    <span><i class="lg-dot" style="background:#f5d64e"></i>5.0-5.5</span>
+    <span><i class="lg-dot" style="background:#3ddc97"></i>5.5-6.0</span>
+    <span><i class="lg-dot" style="background:#2dd4bf"></i>≥6.0</span>
+    <span>圆点 = 样点 · 地形 = SRTM</span>
+  </div>
+  <div class="map-hint">拖拽旋转 · 滚轮缩放 · 点击样点</div>
+</div>
+__MAP_SCRIPT__
+<script>
+var GEO = __GEO_JSON__;
+var SITES = __SITES_JSON__;
+(function () {
+  'use strict';
+  var map = null;
+  var currentRegion = null;
+  var selectedSite = null;
+  var $ = function (id) { return document.getElementById(id); };
+
+  function applyState() {
+    if (!map) return;
+    var visible = currentRegion
+      ? SITES.filter(function (s) { return s.region === currentRegion; })
+      : SITES;
+    if (selectedSite && !visible.some(function (s) { return s.site === selectedSite; })) {
+      selectedSite = null;
+    }
+    map.update({
+      sites: SITES,
+      visibleSites: visible,
+      selectedSite: selectedSite,
+      selectedRegion: currentRegion
+    });
+  }
+
+  if (window.SoilMap3D) {
+    map = window.SoilMap3D.create({
+      container: $('map3d'),
+      labelsEl: $('mapLabels'),
+      tipEl: $('mapTip'),
+      geo: GEO,
+      dem: __DEM_JSON__,
+      terrainTexture: "__TERRAIN_TEX__",
+      maskTexture: "__MASK_TEX__",
+      coastTexture: "__COAST_TEX__",
+      onSelectSite: function (id) {
+        selectedSite = selectedSite === id ? null : id;
+        applyState();
+      },
+      onSelectRegion: function (region) {
+        currentRegion = currentRegion === region ? null : region;
+        applyState();
+      }
+    });
+    applyState();
+  } else {
+    $('map3d').innerHTML = '<div class="empty">三维地图组件未加载，请确认 assets/soil_map_three.bundle.js 存在</div>';
+    $('mapControls').style.display = 'none';
+  }
+
+  var rotateSpeedEl = $('rotateSpeed');
+  var rotateSpeedValEl = $('rotateSpeedVal');
+  var rotateToggleEl = $('rotateToggle');
+  var autoRotatePaused = false;
+  function applyRotateSpeed() {
+    if (!rotateSpeedEl) return;
+    var value = parseFloat(rotateSpeedEl.value);
+    if (!isFinite(value)) value = 17;
+    if (map && map.setRotateSpeed) map.setRotateSpeed(value / 50);
+    if (rotateSpeedValEl) rotateSpeedValEl.textContent = Math.round(value) + '%';
+  }
+  if (rotateSpeedEl) {
+    rotateSpeedEl.addEventListener('input', applyRotateSpeed);
+    applyRotateSpeed();
+  }
+  if (rotateToggleEl) {
+    rotateToggleEl.addEventListener('click', function () {
+      autoRotatePaused = !autoRotatePaused;
+      if (map && map.setAutoRotate) map.setAutoRotate(!autoRotatePaused);
+      rotateToggleEl.textContent = autoRotatePaused ? '继续' : '暂停';
+      rotateToggleEl.classList.toggle('paused', autoRotatePaused);
+    });
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _login_map_script_tag() -> str:
+    local = Path(__file__).resolve().parent / "assets" / "soil_map_three.bundle.js"
+    if local.exists():
+        try:
+            js = local.read_text(encoding="utf-8")
+            if len(js) > 10_000:
+                return "<script>" + js.replace("</script", "<\\/script") + "</script>"
+        except Exception:
+            pass
+    return "<!-- missing assets/soil_map_three.bundle.js -->"
+
+
+def _login_map_assets() -> tuple[str, str, str, str]:
+    dem_json = "null"
+    terrain_uri = ""
+    mask_uri = ""
+    coast_uri = ""
+    try:
+        dem_path = Path("data/elevation/hainan_dem.json")
+        if dem_path.exists():
+            dem_json = json.dumps(
+                json.loads(dem_path.read_text(encoding="utf-8")),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        terrain_path = Path("data/elevation/hainan_terrain.jpg")
+        if terrain_path.exists():
+            terrain_uri = "data:image/jpeg;base64," + base64.b64encode(
+                terrain_path.read_bytes()
+            ).decode("ascii")
+        mask_path = Path("data/elevation/hainan_mask.png")
+        if mask_path.exists():
+            mask_uri = "data:image/png;base64," + base64.b64encode(
+                mask_path.read_bytes()
+            ).decode("ascii")
+        coast_path = Path("data/elevation/hainan_coast_glow.png")
+        if coast_path.exists():
+            coast_uri = "data:image/png;base64," + base64.b64encode(
+                coast_path.read_bytes()
+            ).decode("ascii")
+    except Exception:
+        dem_json = "null"
+        terrain_uri = ""
+        mask_uri = ""
+        coast_uri = ""
+    return dem_json, terrain_uri, mask_uri, coast_uri
+
+
+def _login_map_num(value: Any, digits: int = 2) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        f = float(value)
+        if not math.isfinite(f):
+            return None
+        return round(f, digits)
+    except Exception:
+        return None
+
+
+def _login_map_sites(df: pd.DataFrame) -> list[dict[str, Any]]:
+    sites: list[dict[str, Any]] = []
+    if df is None or df.empty:
+        return sites
+    for sid, grp in df.groupby("site_id"):
+        def mean_of(column: str) -> Optional[float]:
+            if column not in grp.columns:
+                return None
+            values = pd.to_numeric(grp[column], errors="coerce")
+            value = values.mean()
+            return None if pd.isna(value) else float(value)
+
+        lon = mean_of("lon")
+        lat = mean_of("lat")
+        if lon is None or lat is None:
+            continue
+        region = ""
+        if "region" in grp.columns:
+            non_null = grp["region"].dropna().astype(str)
+            if len(non_null):
+                region = normalize_region_name(non_null.iloc[0])
+        dates: list[str] = []
+        if "sampling_date" in grp.columns:
+            dates = sorted(
+                str(d)[:10]
+                for d in grp["sampling_date"].dropna().tolist()
+                if str(d).strip()
+            )
+        sites.append(
+            {
+                "site": str(sid),
+                "region": region,
+                "lon": round(lon, 5),
+                "lat": round(lat, 5),
+                "ph": _login_map_num(mean_of("ph"), 2),
+                "al": _login_map_num(mean_of("al_sat"), 1),
+                "health": _login_map_num(mean_of("health_score"), 1),
+                "latest": dates[-1] if dates else "",
+            }
+        )
+    return sites
+
+
+def _login_map_stats(df: pd.DataFrame) -> dict[str, Any]:
+    if df is None or df.empty:
+        return {"sites": 0, "records": 0, "ph": None, "al": None, "health": None}
+
+    def mean_of(column: str) -> Optional[float]:
+        if column not in df.columns:
+            return None
+        values = pd.to_numeric(df[column], errors="coerce")
+        value = values.mean()
+        return None if pd.isna(value) else float(value)
+
+    return {
+        "sites": int(df["site_id"].nunique()) if "site_id" in df.columns else 0,
+        "records": int(len(df)),
+        "ph": mean_of("ph"),
+        "al": mean_of("al_sat"),
+        "health": mean_of("health_score"),
+    }
+
+
+def _login_map_fmt(value: Optional[float], digits: int) -> str:
+    return "--" if value is None else f"{value:.{digits}f}"
+
+
+def render_hainan_3d_map(df: pd.DataFrame) -> None:
+    # 登录页 3D 地图：复用大屏的真实地貌 + 海水 + 土壤样点场景
+    try:
+        geo = load_hainan_geojson()
+    except Exception:
+        geo = build_fallback_hainan_geojson()
+    sites = _login_map_sites(df)
+    stats = _login_map_stats(df)
+    dem_json, terrain_uri, mask_uri, coast_uri = _login_map_assets()
+    html_doc = (
+        _LOGIN_MAP_TEMPLATE.replace("__MAP_SCRIPT__", _login_map_script_tag())
+        .replace("__GEO_JSON__", json.dumps(geo, ensure_ascii=False))
+        .replace("__SITES_JSON__", json.dumps(sites, ensure_ascii=False))
+        .replace("__DEM_JSON__", dem_json)
+        .replace("__TERRAIN_TEX__", terrain_uri)
+        .replace("__MASK_TEX__", mask_uri)
+        .replace("__COAST_TEX__", coast_uri)
+        .replace("__STAT_SITES__", str(stats.get("sites", 0)))
+        .replace("__STAT_RECORDS__", str(stats.get("records", 0)))
+        .replace("__STAT_PH__", _login_map_fmt(stats.get("ph"), 2))
+        .replace("__STAT_AL__", _login_map_fmt(stats.get("al"), 1))
+        .replace("__STAT_HEALTH__", _login_map_fmt(stats.get("health"), 1))
+    )
+    components.html(html_doc, height=615, scrolling=False)
+
+# ---------- 大屏总览（三维驾驶舱） ----------
+_DASH_DEM_PATH = Path("data/elevation/hainan_dem.json")
+_DASH_TERRAIN_PATH = Path("data/elevation/hainan_terrain.jpg")
+_DASH_MASK_PATH = Path("data/elevation/hainan_mask.png")
+_DASH_COAST_PATH = Path("data/elevation/hainan_coast_glow.png")
+
+
+def _dash_num(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        f = float(value)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+
+def build_dashboard_payload(
+    df: pd.DataFrame, username: str = "", motto: str = ""
+) -> dict[str, Any]:
+    records: list[dict[str, Any]] = []
+    if df is not None and not df.empty:
+        for _, row in df.iterrows():
+            ph = _dash_num(row.get("ph"))
+            lon = _dash_num(row.get("lon"))
+            lat = _dash_num(row.get("lat"))
+            if ph is None or lon is None or lat is None:
+                continue
+            depth_top = _dash_num(row.get("depth_top_cm"))
+            depth_bottom = _dash_num(row.get("depth_bottom_cm"))
+            if depth_top is not None and depth_bottom is not None:
+                depth_label = f"{int(round(depth_top))}-{int(round(depth_bottom))}"
+            else:
+                depth_label = ""
+            al = _dash_num(row.get("al_sat"))
+            health = _dash_num(row.get("health_score"))
+            cec = _dash_num(row.get("cec"))
+            soc = _dash_num(row.get("soc_g_kg"))
+            ex_al = _dash_num(row.get("ex_al"))
+            records.append(
+                {
+                    "site": str(row.get("site_id", "") or ""),
+                    "region": normalize_region_name(row.get("region", "")),
+                    "lon": round(lon, 5),
+                    "lat": round(lat, 5),
+                    "date": str(row.get("sampling_date", "") or "")[:10],
+                    "depth": depth_label,
+                    "depthTop": depth_top,
+                    "ph": round(ph, 2),
+                    "al": None if al is None else round(al, 1),
+                    "health": None if health is None else round(health, 1),
+                    "cec": None if cec is None else round(cec, 2),
+                    "soc": None if soc is None else round(soc, 1),
+                    "exAl": None if ex_al is None else round(ex_al, 2),
+                    "landuse": str(row.get("landuse", "") or ""),
+                }
+            )
+    return {
+        "records": records,
+        "user": username or "guest",
+        "motto": motto or "",
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def _dashboard_script_tags() -> str:
+    assets_dir = Path(__file__).resolve().parent / "assets"
+
+    def _tag(filename: str, cdn_url: str = "") -> str:
+        local = assets_dir / filename
+        if local.exists():
+            try:
+                js = local.read_text(encoding="utf-8")
+                if len(js) > 10_000:
+                    return "<script>" + js.replace("</script", "<\\/script") + "</script>"
+            except Exception:
+                pass
+        if cdn_url:
+            return f'<script src="{cdn_url}"></script>'
+        return f"<!-- missing assets/{filename} -->"
+
+    return "\n".join(
+        [
+            _tag(
+                "echarts.min.js",
+                "https://fastly.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js",
+            ),
+            _tag("soil_map_three.bundle.js"),
+        ]
+    )
+
+
+_DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>热带酸性土壤健康专项数据库 · 总览大屏</title>
+__SCRIPT_TAGS__
+<style>
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: #020a10; overflow: hidden;
+  font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+  color: #d7f3ff;
+}
+#stage {
+  position: absolute; left: 50%; top: 50%;
+  width: 1920px; height: 1080px;
+  transform-origin: center center;
+  background: radial-gradient(1200px 720px at 50% 44%, #08374b 0%, #041a27 46%, #020a10 100%);
+  overflow: hidden;
+}
+#stage::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image:
+    linear-gradient(rgba(34,211,238,.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(34,211,238,.045) 1px, transparent 1px);
+  background-size: 44px 44px;
+  -webkit-mask-image: radial-gradient(circle at 50% 46%, #000 25%, transparent 80%);
+  mask-image: radial-gradient(circle at 50% 46%, #000 25%, transparent 80%);
+}
+#stage::after {
+  content: ""; position: absolute; left: 50%; top: 46%; width: 1180px; height: 1180px;
+  transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle, transparent 0%, transparent 58%, rgba(34,211,238,.05) 59%, transparent 60%, transparent 67%, rgba(34,211,238,.04) 68%, transparent 69%);
+}
+.topbar {
+  position: relative; height: 78px; padding: 0 210px 0 26px; display: flex;
+  align-items: center; justify-content: space-between; z-index: 6;
+}
+.top-left, .top-right { display: flex; align-items: center; gap: 12px; font-size: 13px; color: #8fb9cd; }
+.top-left .dot {
+  width: 7px; height: 7px; border-radius: 50%; background: #34d399;
+  box-shadow: 0 0 10px #34d399; display: inline-block;
+}
+.top-left .sep { width: 1px; height: 14px; background: rgba(56,189,248,.3); }
+.chip {
+  font-size: 11px; letter-spacing: 1px; color: #a5f3fc;
+  border: 1px solid rgba(56,189,248,.45); border-radius: 4px; padding: 3px 8px;
+  background: rgba(8,40,56,.75);
+}
+.chip.active { color: #04121a; background: linear-gradient(180deg,#a5f3fc,#22d3ee); border-color: #67e8f9; font-weight: 700; }
+.clock { font-family: "Bahnschrift", "Consolas", monospace; font-size: 13px; color: #9fe8f5; letter-spacing: 1px; }
+.title-wrap { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); text-align: center; white-space: nowrap; }
+.title-wrap::before, .title-wrap::after {
+  content: ""; position: absolute; top: 22px; width: 210px; height: 1px;
+}
+.title-wrap::before { left: -230px; background: linear-gradient(90deg, transparent, rgba(34,211,238,.75)); }
+.title-wrap::after { right: -230px; background: linear-gradient(90deg, rgba(34,211,238,.75), transparent); }
+.title {
+  font-size: 32px; font-weight: 800; letter-spacing: 7px; line-height: 1.1;
+  background: linear-gradient(180deg, #ffffff 8%, #a5f3fc 62%, #38bdf8 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 0 14px rgba(34,211,238,.45));
+}
+.subtitle { font-size: 10px; letter-spacing: 3.5px; color: #5f8ca3; margin-top: 3px; }
+.grid {
+  position: relative; z-index: 4; height: calc(1080px - 78px);
+  padding: 0 22px 18px; display: grid;
+  grid-template-columns: 372px 1fr 388px; gap: 14px;
+}
+.col { display: flex; flex-direction: column; gap: 14px; min-height: 0; min-width: 0; }
+.card {
+  position: relative; display: flex; flex-direction: column; min-height: 0;
+  padding: 10px 12px 8px; border-radius: 8px;
+  border: 1px solid rgba(56,189,248,.22);
+  background: linear-gradient(180deg, rgba(10,46,64,.74), rgba(4,20,31,.82));
+  box-shadow: inset 0 0 28px rgba(34,211,238,.06), 0 8px 26px rgba(0,0,0,.3);
+}
+.card::before, .card::after {
+  content: ""; position: absolute; width: 14px; height: 14px; pointer-events: none;
+  border-color: #22d3ee; border-style: solid; opacity: .75;
+}
+.card::before { left: -1px; top: -1px; border-width: 2px 0 0 2px; border-radius: 4px 0 0 0; }
+.card::after { right: -1px; bottom: -1px; border-width: 0 2px 2px 0; border-radius: 0 0 4px 0; }
+.left > .card, .right > .card { flex: 1; }
+.card-head {
+  flex: none; height: 24px; display: flex; align-items: center; justify-content: space-between;
+  font-size: 14px; font-weight: 700; letter-spacing: 1px; color: #c9f0ff;
+}
+.card-head > span:first-child { position: relative; padding-left: 10px; }
+.card-head > span:first-child::before {
+  content: ""; position: absolute; left: 0; top: 2px; bottom: 2px; width: 3px; border-radius: 2px;
+  background: linear-gradient(180deg, #67e8f9, #0ea5e9);
+  box-shadow: 0 0 8px rgba(34,211,238,.8);
+}
+.tag { font-size: 9px; letter-spacing: 2px; color: #4d7b91; border: 1px solid rgba(56,189,248,.25); padding: 2px 6px; border-radius: 3px; }
+.chart { flex: 1; width: 100%; min-height: 0; }
+.kpi-row { flex: none; height: 88px; display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.kpi {
+  position: relative; overflow: hidden; padding: 10px 14px; border-radius: 8px;
+  border: 1px solid rgba(56,189,248,.22);
+  background: linear-gradient(180deg, rgba(10,46,64,.74), rgba(4,20,31,.82));
+  display: flex; flex-direction: column; justify-content: center;
+}
+.kpi::after { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: linear-gradient(90deg, transparent, #22d3ee, transparent); opacity: .75; }
+.kpi-label { font-size: 11px; letter-spacing: 1px; color: #7fa9bd; }
+.kpi-value {
+  font-family: "Bahnschrift", "DIN Alternate", "Segoe UI", sans-serif;
+  font-size: 30px; font-weight: 700; line-height: 1.15; color: #5eead4;
+  text-shadow: 0 0 16px rgba(45,212,191,.45);
+}
+.kpi-unit { position: absolute; right: 12px; bottom: 9px; font-size: 10px; color: #4d7b91; }
+.map-card { flex: 1; padding: 8px 8px 6px; }
+.map-card .card-head { padding: 0 6px; }
+.map-stage {
+  position: relative; flex: 1; min-height: 0; overflow: hidden; border-radius: 6px;
+  background: radial-gradient(62% 72% at 50% 55%, rgba(12,66,88,.28), rgba(2,10,16,0) 72%);
+}
+.map-canvas { position: absolute; inset: 0; }
+.map-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 3; }
+.region-label {
+  position: absolute; transform: translate(-50%,-100%);
+  padding: 4px 8px; border-radius: 4px; white-space: nowrap;
+  background: rgba(2,18,28,.82); border: 1px solid rgba(34,211,238,.45);
+  color: #c9f0ff; font-size: 12px; line-height: 1.2;
+  box-shadow: 0 0 12px rgba(34,211,238,.25), inset 0 0 8px rgba(34,211,238,.12);
+  pointer-events: auto; cursor: pointer; transition: opacity .2s, border-color .2s;
+}
+.region-label .rl-dot, .site-label .rl-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  margin-right: 5px; vertical-align: 1px; box-shadow: 0 0 6px currentColor;
+}
+.region-label .rl-name { font-weight: 700; letter-spacing: 1px; }
+.region-label .rl-val { margin-left: 6px; color: #7fe7f7; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+.region-label::after {
+  content: ""; position: absolute; left: 50%; top: 100%; width: 1px; height: 16px;
+  background: linear-gradient(180deg, rgba(34,211,238,.8), rgba(34,211,238,0));
+  transform: translateX(-50%);
+}
+.region-label.active { border-color: #67e8f9; color: #fff; box-shadow: 0 0 18px rgba(34,211,238,.55); }
+.region-label.dim { opacity: .35; }
+.site-label {
+  position: absolute; transform: translate(-50%,-100%);
+  padding: 4px 8px; border-radius: 4px; white-space: nowrap;
+  background: rgba(2,16,26,.92); border: 1px solid #67e8f9; color: #eaffff;
+  font-size: 11px; box-shadow: 0 0 14px rgba(34,211,238,.5);
+}
+.site-label::after {
+  content: ""; position: absolute; left: 50%; top: 100%; width: 1px; height: 14px;
+  background: linear-gradient(180deg, #67e8f9, rgba(34,211,238,0));
+  transform: translateX(-50%);
+}
+.site-label .rl-val { margin-left: 6px; color: #7fe7f7; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+.site-hover {
+  position: absolute; width: 20px; height: 20px; margin: -10px 0 0 -10px;
+  border-radius: 50%; border: 1px solid rgba(103,232,249,.9);
+  box-shadow: 0 0 12px rgba(34,211,238,.8), inset 0 0 8px rgba(34,211,238,.4);
+  display: none; pointer-events: none;
+}
+.map-tip {
+  position: absolute; display: none; z-index: 5; pointer-events: none;
+  padding: 9px 11px; border-radius: 6px; white-space: nowrap;
+  background: rgba(2,16,26,.95); border: 1px solid rgba(34,211,238,.45);
+  box-shadow: 0 0 18px rgba(34,211,238,.2); font-size: 11px; color: #cfefff;
+  transform: translate(-50%,-115%);
+}
+.map-tip .tip-title { color: #a5f3fc; font-weight: 700; font-size: 12px; margin-bottom: 3px; }
+.map-tip .tip-title span { color: #7c9fb2; font-weight: 400; font-size: 10px; margin-left: 4px; }
+.map-tip .tip-row { display: flex; justify-content: space-between; gap: 18px; line-height: 1.65; }
+.map-tip .tip-row b { color: #7fa9bd; font-weight: 400; }
+.map-hint {
+  position: absolute; right: 14px; bottom: 12px; z-index: 4;
+  padding: 4px 8px; border-radius: 4px; font-size: 10px; color: #5f8498;
+  background: rgba(2,16,26,.55); border: 1px solid rgba(56,189,248,.14);
+}
+.map-controls {
+  position: absolute; top: 12px; right: 14px; z-index: 7;
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; border-radius: 6px;
+  background: rgba(2,16,26,.72); border: 1px solid rgba(56,189,248,.22);
+  font-size: 10px; color: #8fb9cd; pointer-events: auto;
+}
+.map-controls .mc-label { letter-spacing: 1px; color: #7fa9bd; }
+.map-controls input[type="range"] {
+  width: 86px; height: 14px; margin: 0; accent-color: #22d3ee; cursor: pointer;
+}
+.map-controls .mc-value {
+  width: 30px; text-align: right; color: #a5f3fc;
+  font-family: "Bahnschrift", "Segoe UI", sans-serif;
+}
+.map-controls button {
+  font-family: inherit; font-size: 10px; cursor: pointer;
+  color: #a5f3fc; background: rgba(8,40,56,.78);
+  border: 1px solid rgba(56,189,248,.32); border-radius: 4px;
+  padding: 3px 8px; transition: all .2s;
+}
+.map-controls button:hover { color: #fff; border-color: #22d3ee; box-shadow: 0 0 10px rgba(34,211,238,.35); }
+.map-controls button.paused { color: #04121a; background: #67e8f9; border-color: #67e8f9; }
+.map-legend {
+  position: absolute; left: 14px; bottom: 12px; z-index: 3;
+  display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid rgba(56,189,248,.2); background: rgba(2,16,26,.72);
+  font-size: 10px; color: #8fb9cd;
+}
+.lg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+.region-tabs { flex: none; height: 50px; display: flex; align-items: center; justify-content: center; gap: 10px; }
+.region-tabs button {
+  font-family: inherit; font-size: 12px; letter-spacing: 1px; cursor: pointer;
+  color: #9fd0e3; background: rgba(8,40,56,.78); border: 1px solid rgba(56,189,248,.28);
+  border-radius: 14px; padding: 6px 16px; transition: all .2s;
+}
+.region-tabs button:hover { color: #fff; border-color: #22d3ee; box-shadow: 0 0 12px rgba(34,211,238,.35); }
+.region-tabs button.active {
+  color: #fff; border-color: #67e8f9;
+  background: linear-gradient(180deg, rgba(34,211,238,.3), rgba(14,116,144,.38));
+  box-shadow: 0 0 16px rgba(34,211,238,.5), inset 0 0 12px rgba(34,211,238,.25);
+}
+.site-title {
+  flex: none; margin-top: 2px; font-family: "Bahnschrift", "Segoe UI", sans-serif;
+  font-size: 23px; font-weight: 700; letter-spacing: 1px; color: #eaffff;
+}
+.site-sub { flex: none; margin: 2px 0 8px; font-size: 10px; color: #6f9cb1; }
+.site-metrics { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; align-content: stretch; }
+.sm { padding: 6px 8px; min-height: 52px; border-radius: 6px; border: 1px solid rgba(56,189,248,.16); background: rgba(5,26,38,.62); }
+.sm-label { font-size: 10px; color: #749db2; }
+.sm-value { margin-top: 2px; font-family: "Bahnschrift", "Segoe UI", sans-serif; font-size: 19px; font-weight: 700; color: #67e8f9; line-height: 1.15; }
+.sm-value small { margin-left: 2px; font-size: 9px; font-weight: 400; color: #5c8497; }
+.empty { display: flex; align-items: center; justify-content: center; height: 100%; color: #6f9cb1; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <header class="topbar">
+    <div class="top-left">
+      <span class="dot"></span>
+      <span>海南省 · 热带土壤监测</span>
+      <span class="sep"></span>
+      <span id="topDate">--</span>
+    </div>
+    <div class="title-wrap">
+      <div class="title">热带酸性土壤健康专项数据库</div>
+      <div class="subtitle">TROPICAL ACID SOIL HEALTH DASHBOARD · HAINAN</div>
+    </div>
+    <div class="top-right">
+      <span class="chip active">总览大屏</span>
+      <span class="chip">三维驾驶舱</span>
+      <span class="clock" id="clock">--:--:--</span>
+    </div>
+  </header>
+  <main class="grid">
+    <section class="col left">
+      <div class="card">
+        <div class="card-head"><span>区域平均 pH</span><span class="tag">REGION</span></div>
+        <div id="regionChart" class="chart"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span>pH 分级占比</span><span class="tag">DISTRIBUTION</span></div>
+        <div id="phDonut" class="chart"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span>年度 pH / 铝饱和度趋势</span><span class="tag">TREND</span></div>
+        <div id="trendChart" class="chart"></div>
+      </div>
+    </section>
+    <section class="col center">
+      <div class="kpi-row">
+        <div class="kpi"><div class="kpi-label">样点数</div><div class="kpi-value" id="kpiSites">--</div><div class="kpi-unit">个</div></div>
+        <div class="kpi"><div class="kpi-label">采样记录</div><div class="kpi-value" id="kpiRecords">--</div><div class="kpi-unit">条</div></div>
+        <div class="kpi"><div class="kpi-label">平均 pH</div><div class="kpi-value" id="kpiPh">--</div><div class="kpi-unit"></div></div>
+        <div class="kpi"><div class="kpi-label">平均铝饱和度</div><div class="kpi-value" id="kpiAl">--</div><div class="kpi-unit">%</div></div>
+        <div class="kpi"><div class="kpi-label">平均健康评分</div><div class="kpi-value" id="kpiHealth">--</div><div class="kpi-unit">分</div></div>
+      </div>
+      <div class="card map-card">
+        <div class="card-head"><span>海南岛真实地貌与土壤健康三维分布</span><span class="tag">3D TERRAIN</span></div>
+        <div class="map-stage">
+          <div id="map3d" class="map-canvas"></div>
+          <div id="mapLabels" class="map-labels"></div>
+          <div id="mapTip" class="map-tip"></div>
+          <div class="map-controls" id="mapControls">
+            <span class="mc-label">旋转速度</span>
+            <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="17" />
+            <span class="mc-value" id="rotateSpeedVal">17%</span>
+            <button id="rotateToggle" type="button">暂停</button>
+          </div>
+        </div>
+        <div class="map-legend">
+          <span><i class="lg-dot" style="background:#ef4444"></i>pH&lt;4.5</span>
+          <span><i class="lg-dot" style="background:#f59e0b"></i>4.5-5.0</span>
+          <span><i class="lg-dot" style="background:#eab308"></i>5.0-5.5</span>
+          <span><i class="lg-dot" style="background:#22c55e"></i>5.5-6.0</span>
+          <span><i class="lg-dot" style="background:#14b8a6"></i>≥6.0</span>
+          <span>圆点 = 样点 · 地形 = SRTM 真实海拔</span>
+        </div>
+        <div class="map-hint">拖拽旋转 · 滚轮缩放 · 点击样点</div>
+      </div>
+      <div class="region-tabs" id="regionTabs"></div>
+    </section>
+    <section class="col right">
+      <div class="card">
+        <div class="card-head"><span>样点详情</span><span class="tag" id="siteTag">SITE</span></div>
+        <div class="site-title" id="siteTitle">请选择样点</div>
+        <div class="site-sub" id="siteSub">点击地图上的样点查看详情</div>
+        <div class="site-metrics" id="siteMetrics"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span>深度剖面</span><span class="tag">PROFILE</span></div>
+        <div id="profileChart" class="chart"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span>样点 vs 区域</span><span class="tag">RADAR</span></div>
+        <div id="radarChart" class="chart"></div>
+      </div>
+    </section>
+  </main>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var DATA = __DATA_JSON__;
+  var GEO = __GEO_JSON__;
+  var DEM = __DEM_JSON__;
+  var $ = function (id) { return document.getElementById(id); };
+  var fmt = function (v, d) {
+    if (v === null || v === undefined || isNaN(Number(v))) return '--';
+    return Number(v).toFixed(d === undefined ? 1 : d);
+  };
+  var mean = function (arr) {
+    var a = (arr || []).filter(function (v) { return v !== null && v !== undefined && !isNaN(Number(v)); });
+    if (!a.length) return null;
+    return a.reduce(function (x, y) { return x + Number(y); }, 0) / a.length;
+  };
+  var uniq = function (arr) { return Array.from(new Set(arr)); };
+  var norm = function (s) { return String(s === null || s === undefined ? '' : s).replace(/(黎族苗族自治县|黎族自治县|苗族自治县|市|县|区)$/, ''); };
+
+  var records = (DATA.records || []).filter(function (r) { return r && r.site; });
+  records.forEach(function (r) { r.region = norm(r.region); });
+
+  var siteMap = new Map();
+  records.forEach(function (r) {
+    if (!siteMap.has(r.site)) siteMap.set(r.site, { site: r.site, region: r.region, lon: 0, lat: 0, rows: [] });
+    siteMap.get(r.site).rows.push(r);
+  });
+  var sites = Array.from(siteMap.values()).map(function (s) {
+    s.lon = mean(s.rows.map(function (r) { return r.lon; }));
+    s.lat = mean(s.rows.map(function (r) { return r.lat; }));
+    s.ph = mean(s.rows.map(function (r) { return r.ph; }));
+    s.al = mean(s.rows.map(function (r) { return r.al; }));
+    s.health = mean(s.rows.map(function (r) { return r.health; }));
+    s.cec = mean(s.rows.map(function (r) { return r.cec; }));
+    s.soc = mean(s.rows.map(function (r) { return r.soc; }));
+    s.exAl = mean(s.rows.map(function (r) { return r.exAl; }));
+    s.records = s.rows.length;
+    s.dates = uniq(s.rows.map(function (r) { return r.date; }).filter(Boolean)).sort();
+    s.latest = s.dates.length ? s.dates[s.dates.length - 1] : '';
+    return s;
+  });
+  var siteById = new Map(sites.map(function (s) { return [s.site, s]; }));
+  var regions = uniq(records.map(function (r) { return r.region; }).filter(Boolean)).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+
+  var state = { region: null, site: null };
+  if (sites.length) {
+    var initial = sites.slice().sort(function (a, b) {
+      return (b.dates.length - a.dates.length) || ((a.ph || 9) - (b.ph || 9));
+    })[0];
+    state.site = initial.site;
+  }
+
+  var filteredRecords = function () { return state.region ? records.filter(function (r) { return r.region === state.region; }) : records; };
+  var filteredSites = function () { return state.region ? sites.filter(function (s) { return s.region === state.region; }) : sites; };
+
+  var phClass = function (ph) {
+    if (ph === null || ph === undefined || isNaN(Number(ph))) return { name: '未知', color: '#64748b' };
+    if (ph < 4.5) return { name: 'pH<4.5', color: '#ef4444' };
+    if (ph < 5.0) return { name: '4.5-5.0', color: '#f59e0b' };
+    if (ph < 5.5) return { name: '5.0-5.5', color: '#eab308' };
+    if (ph < 6.0) return { name: '5.5-6.0', color: '#22c55e' };
+    return { name: 'pH>=6.0', color: '#14b8a6' };
+  };
+
+  var tooltipBase = function () {
+    return {
+      backgroundColor: 'rgba(2,16,26,.94)',
+      borderColor: 'rgba(34,211,238,.55)',
+      borderWidth: 1,
+      textStyle: { color: '#d9f6ff', fontSize: 12 },
+      extraCssText: 'box-shadow:0 0 18px rgba(34,211,238,.25);border-radius:6px;',
+      confine: true
+    };
+  };
+  var axisLabel = { color: '#7fa9bd', fontSize: 10 };
+  var splitLine = { lineStyle: { color: 'rgba(56,189,248,.08)' } };
+  var axisLine = { lineStyle: { color: 'rgba(56,189,248,.28)' } };
+
+  if (!records.length) {
+    $('map3d').innerHTML = '<div class="empty">暂无数据</div>';
+    $('siteTitle').textContent = '暂无数据';
+    return;
+  }
+
+  var chartRegion = echarts.init($('regionChart'));
+  var chartDonut = echarts.init($('phDonut'));
+  var chartTrend = echarts.init($('trendChart'));
+  var chartProfile = echarts.init($('profileChart'));
+  var chartRadar = echarts.init($('radarChart'));
+
+  var soilMap = null;
+  if (window.SoilMap3D) {
+    soilMap = window.SoilMap3D.create({
+      container: $('map3d'),
+      labelsEl: $('mapLabels'),
+      tipEl: $('mapTip'),
+      geo: GEO,
+      dem: DEM,
+      terrainTexture: "__TERRAIN_TEX__",
+      maskTexture: "__TERRAIN_MASK__",
+      coastTexture: "__COAST_TEX__",
+      onSelectSite: function (id) { selectSite(id); },
+      onSelectRegion: function (reg) { setRegion(reg); }
+    });
+  } else {
+    $('map3d').innerHTML = '<div class="empty">三维地图组件未加载，请确认 assets/soil_map_three.bundle.js 存在</div>';
+    $('mapControls').style.display = 'none';
+  }
+
+  var rotateSpeedEl = $('rotateSpeed');
+  var rotateSpeedValEl = $('rotateSpeedVal');
+  var rotateToggleEl = $('rotateToggle');
+  var autoRotatePaused = false;
+  function applyRotateSpeed() {
+    if (!rotateSpeedEl) return;
+    var value = parseFloat(rotateSpeedEl.value);
+    if (!isFinite(value)) value = 17;
+    if (soilMap && soilMap.setRotateSpeed) soilMap.setRotateSpeed(value / 50);
+    if (rotateSpeedValEl) rotateSpeedValEl.textContent = Math.round(value) + '%';
+  }
+  if (rotateSpeedEl) {
+    rotateSpeedEl.addEventListener('input', applyRotateSpeed);
+    applyRotateSpeed();
+  }
+  if (rotateToggleEl) {
+    rotateToggleEl.addEventListener('click', function () {
+      autoRotatePaused = !autoRotatePaused;
+      if (soilMap && soilMap.setAutoRotate) soilMap.setAutoRotate(!autoRotatePaused);
+      rotateToggleEl.textContent = autoRotatePaused ? '继续' : '暂停';
+      rotateToggleEl.classList.toggle('paused', autoRotatePaused);
+    });
+  }
+
+  function renderKpis() {
+    var fr = filteredRecords();
+    var fs = filteredSites();
+    $('kpiSites').textContent = fs.length;
+    $('kpiRecords').textContent = fr.length;
+    $('kpiPh').textContent = fmt(mean(fr.map(function (r) { return r.ph; })), 2);
+    $('kpiAl').textContent = fmt(mean(fr.map(function (r) { return r.al; })), 1);
+    $('kpiHealth').textContent = fmt(mean(fr.map(function (r) { return r.health; })), 1);
+  }
+
+  function renderRegionChart() {
+    var vals = regions.map(function (reg) {
+      return mean(sites.filter(function (s) { return s.region === reg; }).map(function (s) { return s.ph; }));
+    });
+    var data = regions.map(function (reg, i) {
+      var active = state.region === reg;
+      return {
+        value: vals[i] === null ? 0 : +vals[i].toFixed(2),
+        itemStyle: {
+          borderRadius: [6, 6, 0, 0],
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, active
+            ? [{ offset: 0, color: '#a5f3fc' }, { offset: 1, color: 'rgba(34,211,238,.28)' }]
+            : [{ offset: 0, color: '#22d3ee' }, { offset: 1, color: 'rgba(14,116,144,.14)' }])
+        },
+        label: { color: active ? '#ffffff' : '#8fd8ea' }
+      };
+    });
+    chartRegion.setOption({
+      animationDuration: 500,
+      grid: { left: 40, right: 14, top: 26, bottom: 24 },
+      tooltip: Object.assign(tooltipBase(), {
+        trigger: 'axis', axisPointer: { type: 'shadow' },
+        valueFormatter: function (v) { return Number(v).toFixed(2); }
+      }),
+      xAxis: { type: 'category', data: regions, axisLabel: axisLabel, axisLine: axisLine, axisTick: { show: false } },
+      yAxis: { type: 'value', min: 3.8, max: 7.2, interval: 0.6, axisLabel: axisLabel, splitLine: splitLine, axisLine: { show: false } },
+      series: [{
+        type: 'bar', barWidth: 24, data: data,
+        label: {
+          show: true, position: 'top', distance: 4, color: '#9fe8f5', fontSize: 11, fontWeight: 600,
+          formatter: function (p) { return Number(p.value).toFixed(2); }
+        },
+        emphasis: { itemStyle: { shadowBlur: 14, shadowColor: 'rgba(34,211,238,.8)' } }
+      }]
+    }, true);
+  }
+
+  function renderDonut() {
+    var fr = filteredRecords();
+    var bins = [
+      { name: 'pH < 4.5', test: function (r) { return r.ph < 4.5; }, color: '#ef4444' },
+      { name: '4.5 - 5.0', test: function (r) { return r.ph >= 4.5 && r.ph < 5.0; }, color: '#f59e0b' },
+      { name: '5.0 - 5.5', test: function (r) { return r.ph >= 5.0 && r.ph < 5.5; }, color: '#eab308' },
+      { name: '5.5 - 6.0', test: function (r) { return r.ph >= 5.5 && r.ph < 6.0; }, color: '#22c55e' },
+      { name: 'pH >= 6.0', test: function (r) { return r.ph >= 6.0; }, color: '#14b8a6' }
+    ];
+    var data = bins.map(function (b) {
+      return { name: b.name, value: fr.filter(b.test).length, itemStyle: { color: b.color } };
+    }).filter(function (d) { return d.value > 0; });
+    chartDonut.setOption({
+      tooltip: Object.assign(tooltipBase(), { trigger: 'item', formatter: '{b}<br/>{c} 条（{d}%）' }),
+      legend: {
+        orient: 'vertical', right: 2, top: 'middle', itemWidth: 8, itemHeight: 8, itemGap: 8,
+        textStyle: { color: '#8fb9cd', fontSize: 10 },
+        formatter: function (name) {
+          var it = data.find(function (d) { return d.name === name; });
+          return it ? name + '  ' + it.value : name;
+        }
+      },
+      title: {
+        text: String(fr.length), subtext: '采样记录', left: '36%', top: '36%',
+        textAlign: 'center', textVerticalAlign: 'middle',
+        textStyle: { color: '#eaffff', fontSize: 26, fontWeight: 700, fontFamily: 'Bahnschrift' },
+        subtextStyle: { color: '#6f9cb1', fontSize: 11 }
+      },
+      series: [{
+        type: 'pie', radius: ['52%', '74%'], center: ['36%', '52%'], avoidLabelOverlap: false,
+        itemStyle: { borderColor: 'rgba(2,14,22,.9)', borderWidth: 3, borderRadius: 4 },
+        label: { show: false }, labelLine: { show: false },
+        emphasis: { scale: true, scaleSize: 5, itemStyle: { shadowBlur: 18, shadowColor: 'rgba(34,211,238,.7)' } },
+        data: data
+      }]
+    }, true);
+  }
+
+  function renderTrend() {
+    var fr = filteredRecords();
+    var byYear = new Map();
+    fr.forEach(function (r) {
+      var y = (r.date || '').slice(0, 4);
+      if (!y) return;
+      if (!byYear.has(y)) byYear.set(y, []);
+      byYear.get(y).push(r);
+    });
+    var years = Array.from(byYear.keys()).sort();
+    var phY = years.map(function (y) { var v = mean(byYear.get(y).map(function (r) { return r.ph; })); return v === null ? null : +v.toFixed(2); });
+    var alY = years.map(function (y) { var v = mean(byYear.get(y).map(function (r) { return r.al; })); return v === null ? null : +v.toFixed(1); });
+    chartTrend.setOption({
+      tooltip: Object.assign(tooltipBase(), { trigger: 'axis' }),
+      legend: {
+        data: ['平均 pH', '铝饱和度'], right: 6, top: 0, itemWidth: 14, itemHeight: 2,
+        textStyle: { color: '#8fb9cd', fontSize: 10 }
+      },
+      grid: { left: 36, right: 40, top: 30, bottom: 24 },
+      xAxis: { type: 'category', boundaryGap: false, data: years.map(function (y) { return y + '年'; }), axisLabel: axisLabel, axisLine: axisLine, axisTick: { show: false } },
+      yAxis: [
+        { type: 'value', name: 'pH', nameTextStyle: { color: '#5f8ca3', fontSize: 9 }, min: 3.8, max: 7.2, interval: 0.8, axisLabel: axisLabel, splitLine: splitLine, axisLine: { show: false } },
+        { type: 'value', name: '铝饱和 %', nameTextStyle: { color: '#5f8ca3', fontSize: 9 }, min: 0, max: 60, axisLabel: axisLabel, splitLine: { show: false }, axisLine: { show: false } }
+      ],
+      series: [
+        {
+          name: '平均 pH', type: 'line', smooth: true, symbol: 'circle', symbolSize: 6, data: phY,
+          lineStyle: { width: 2, color: '#22d3ee', shadowBlur: 10, shadowColor: 'rgba(34,211,238,.6)' },
+          itemStyle: { color: '#67e8f9' },
+          areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: 'rgba(34,211,238,.28)' }, { offset: 1, color: 'rgba(34,211,238,0)' }]) }
+        },
+        {
+          name: '铝饱和度', type: 'line', yAxisIndex: 1, smooth: true, symbol: 'none', data: alY,
+          lineStyle: { width: 1.5, type: 'dashed', color: '#f59e0b' }, itemStyle: { color: '#f59e0b' }
+        }
+      ]
+    }, true);
+  }
+
+  function renderMap() {
+    if (!soilMap) return;
+    soilMap.update({
+      sites: sites,
+      visibleSites: filteredSites(),
+      selectedSite: state.site,
+      selectedRegion: state.region
+    });
+  }
+
+  function renderSite() {
+    var s = siteById.get(state.site);
+    if (!s) {
+      $('siteTag').textContent = 'SITE';
+      $('siteTitle').textContent = '请选择样点';
+      $('siteSub').textContent = '点击地图上的样点查看详情';
+      $('siteMetrics').innerHTML = '';
+      return;
+    }
+    $('siteTag').textContent = s.region;
+    $('siteTitle').textContent = s.site;
+    $('siteSub').textContent = s.records + ' 条记录 · ' + s.dates.length + ' 个采样期次 · 最新 ' + (s.latest || '-');
+    var items = [
+      ['pH', fmt(s.ph, 2), ''],
+      ['铝饱和度', fmt(s.al, 1), '%'],
+      ['健康评分', fmt(s.health, 1), '分'],
+      ['CEC', fmt(s.cec, 2), 'cmol/kg'],
+      ['有机碳', fmt(s.soc, 1), 'g/kg'],
+      ['交换性 Al', fmt(s.exAl, 2), 'cmol/kg']
+    ];
+    $('siteMetrics').innerHTML = items.map(function (it) {
+      return '<div class="sm"><div class="sm-label">' + it[0] + '</div><div class="sm-value">' + it[1] +
+        (it[2] ? '<small>' + it[2] + '</small>' : '') + '</div></div>';
+    }).join('');
+  }
+
+  function renderProfile() {
+    var s = siteById.get(state.site);
+    if (!s) { chartProfile.clear(); return; }
+    var groups = new Map();
+    s.rows.forEach(function (r) {
+      var key = r.depth || (r.depthTop !== null && r.depthTop !== undefined ? r.depthTop + 'cm' : '-');
+      if (!groups.has(key)) groups.set(key, { key: key, top: r.depthTop === null || r.depthTop === undefined ? 999 : r.depthTop, ph: [], al: [] });
+      var g = groups.get(key);
+      g.ph.push(r.ph);
+      g.al.push(r.al);
+    });
+    var list = Array.from(groups.values()).sort(function (a, b) { return a.top - b.top; });
+    var labels = list.map(function (g) { return g.key; });
+    var ph = list.map(function (g) { var v = mean(g.ph); return v === null ? null : +v.toFixed(2); });
+    var al = list.map(function (g) { var v = mean(g.al); return v === null ? null : +v.toFixed(1); });
+    chartProfile.setOption({
+      tooltip: Object.assign(tooltipBase(), { trigger: 'axis' }),
+      legend: {
+        data: ['pH', '铝饱和度'], right: 6, top: 0, itemWidth: 14, itemHeight: 2,
+        textStyle: { color: '#8fb9cd', fontSize: 10 }
+      },
+      grid: { left: 34, right: 38, top: 30, bottom: 24 },
+      xAxis: {
+        type: 'category', data: labels,
+        axisLabel: { color: '#7fa9bd', fontSize: 9, formatter: function (v) { return v; } },
+        axisLine: axisLine, axisTick: { show: false }
+      },
+      yAxis: [
+        { type: 'value', name: 'pH', nameTextStyle: { color: '#5f8ca3', fontSize: 9 }, min: 3.8, max: 7.2, interval: 0.8, axisLabel: axisLabel, splitLine: splitLine, axisLine: { show: false } },
+        { type: 'value', name: '铝饱和 %', nameTextStyle: { color: '#5f8ca3', fontSize: 9 }, min: 0, max: 60, axisLabel: axisLabel, splitLine: { show: false }, axisLine: { show: false } }
+      ],
+      series: [
+        {
+          name: 'pH', type: 'line', smooth: true, symbol: 'circle', symbolSize: 5, data: ph,
+          lineStyle: { width: 2, color: '#22d3ee' }, itemStyle: { color: '#67e8f9' },
+          areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: 'rgba(34,211,238,.25)' }, { offset: 1, color: 'rgba(34,211,238,0)' }]) }
+        },
+        {
+          name: '铝饱和度', type: 'bar', yAxisIndex: 1, barWidth: 12, data: al,
+          itemStyle: { color: 'rgba(245,158,11,.55)', borderRadius: [4, 4, 0, 0] }
+        }
+      ]
+    }, true);
+  }
+
+  function renderRadar() {
+    var s = siteById.get(state.site);
+    chartRadar.clear();
+    if (!s) return;
+    var scope = state.region ? sites.filter(function (x) { return x.region === state.region; }) : sites;
+    var avg = function (key) { return mean(scope.map(function (x) { return x[key]; })); };
+    var scale = function (v, min, max) {
+      if (v === null || v === undefined || isNaN(Number(v))) return 0;
+      return Math.max(0, Math.min(100, (v - min) / (max - min) * 100));
+    };
+    var rev = function (v, min, max) {
+      if (v === null || v === undefined || isNaN(Number(v))) return 0;
+      return 100 - scale(v, min, max);
+    };
+    var siteVals = [
+      scale(s.ph, 3.8, 7.2), rev(s.al, 0, 60), scale(s.health, 0, 100), scale(s.cec, 0, 30), scale(s.soc, 0, 40)
+    ].map(function (v) { return +v.toFixed(1); });
+    var areaVals = [
+      scale(avg('ph'), 3.8, 7.2), rev(avg('al'), 0, 60), scale(avg('health'), 0, 100), scale(avg('cec'), 0, 30), scale(avg('soc'), 0, 40)
+    ].map(function (v) { return +v.toFixed(1); });
+    var areaName = state.region ? state.region + '均值' : '全区均值';
+    chartRadar.setOption({
+      tooltip: Object.assign(tooltipBase(), { trigger: 'item' }),
+      legend: {
+        data: ['当前样点', areaName], right: 6, top: 0, itemWidth: 12, itemHeight: 2,
+        textStyle: { color: '#8fb9cd', fontSize: 10 }
+      },
+      radar: {
+        center: ['50%', '56%'], radius: '62%',
+        indicator: [
+          { name: 'pH', max: 100 }, { name: '铝饱和度', max: 100 }, { name: '健康评分', max: 100 },
+          { name: 'CEC', max: 100 }, { name: '有机碳', max: 100 }
+        ],
+        axisName: { color: '#7fa9bd', fontSize: 9 },
+        splitNumber: 4,
+        splitArea: { areaStyle: { color: ['rgba(8,47,64,.25)', 'rgba(6,30,44,.35)'] } },
+        splitLine: { lineStyle: { color: 'rgba(56,189,248,.18)' } },
+        axisLine: { lineStyle: { color: 'rgba(56,189,248,.22)' } }
+      },
+      series: [{
+        type: 'radar', symbol: 'circle', symbolSize: 4,
+        data: [
+          { value: siteVals, name: '当前样点', lineStyle: { color: '#67e8f9', width: 2 }, itemStyle: { color: '#67e8f9' }, areaStyle: { color: 'rgba(34,211,238,.22)' } },
+          { value: areaVals, name: areaName, lineStyle: { color: '#f59e0b', width: 1.5, type: 'dashed' }, itemStyle: { color: '#f59e0b' }, areaStyle: { color: 'rgba(245,158,11,.08)' } }
+        ]
+      }]
+    }, true);
+  }
+
+  function renderTabs() {
+    var html = ['<button data-reg="" class="' + (state.region ? '' : 'active') + '">全部</button>'];
+    regions.forEach(function (r) {
+      html.push('<button data-reg="' + r + '" class="' + (state.region === r ? 'active' : '') + '">' + r + '</button>');
+    });
+    $('regionTabs').innerHTML = html.join('');
+    Array.prototype.forEach.call($('regionTabs').querySelectorAll('button'), function (btn) {
+      btn.onclick = function () { setRegion(btn.getAttribute('data-reg') || null); };
+    });
+  }
+
+  function setRegion(reg) {
+    state.region = reg || null;
+    var list = filteredSites();
+    if (!state.site || !list.some(function (s) { return s.site === state.site; })) {
+      var pick = list.slice().sort(function (a, b) { return (b.health || 0) - (a.health || 0); })[0];
+      state.site = pick ? pick.site : null;
+    }
+    renderAll();
+  }
+
+  function selectSite(id) {
+    if (!siteById.has(id)) return;
+    state.site = id;
+    renderAll();
+  }
+
+  function renderAll() {
+    renderKpis();
+    renderRegionChart();
+    renderDonut();
+    renderTrend();
+    renderMap();
+    renderSite();
+    renderProfile();
+    renderRadar();
+    renderTabs();
+  }
+
+  chartRegion.on('click', function (p) { setRegion(p.name); });
+
+  function tick() {
+    var now = new Date();
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    var weeks = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    $('clock').textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+    $('topDate').textContent = (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + weeks[now.getDay()];
+  }
+  tick();
+  setInterval(tick, 1000);
+
+  function fit() {
+    var s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
+    $('stage').style.transform = 'translate(-50%, -50%) scale(' + s + ')';
+  }
+  window.addEventListener('resize', fit);
+  fit();
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+_DASHBOARD_STREAMLIT_CSS = """
+<style>
+[data-testid="stSidebar"], [data-testid="stHeader"] { display: none !important; }
+.stApp { overflow: hidden !important; }
+.main .block-container,
+[data-testid="stMainBlockContainer"],
+[data-testid="stAppViewBlockContainer"] {
+    padding: 0 !important; margin: 0 !important; max-width: 100% !important;
+}
+.stApp iframe {
+    position: fixed !important; top: 0 !important; left: 0 !important;
+    z-index: 1 !important;
+    width: 100vw !important; height: 100vh !important;
+    display: block !important; border: 0 !important;
+}
+.stApp div:has(> iframe) {
+    height: 100vh !important; width: 100vw !important;
+    max-width: 100vw !important; padding: 0 !important; overflow: hidden !important;
+}
+.st-key-dash_exit {
+    position: fixed !important; top: 14px !important; right: 18px !important;
+    width: auto !important; max-width: none !important;
+    z-index: 999999 !important;
+}
+.st-key-dash_exit button {
+    background: rgba(3, 22, 32, .88) !important;
+    color: #a5f3fc !important;
+    border: 1px solid rgba(34, 211, 238, .55) !important;
+    border-radius: 8px !important;
+    padding: 5px 12px !important;
+    font-size: 12px !important;
+    box-shadow: 0 0 14px rgba(34, 211, 238, .25) !important;
+}
+</style>
+"""
+
+
+def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str = "") -> None:
+    payload = build_dashboard_payload(df, username, motto)
+    try:
+        geo = load_hainan_geojson()
+    except Exception:
+        geo = build_fallback_hainan_geojson()
+    dem_json = "null"
+    terrain_uri = ""
+    mask_uri = ""
+    coast_uri = ""
+    try:
+        if _DASH_DEM_PATH.exists():
+            dem_json = json.dumps(
+                json.loads(_DASH_DEM_PATH.read_text(encoding="utf-8")),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        if _DASH_TERRAIN_PATH.exists():
+            terrain_uri = "data:image/jpeg;base64," + base64.b64encode(
+                _DASH_TERRAIN_PATH.read_bytes()
+            ).decode("ascii")
+        if _DASH_MASK_PATH.exists():
+            mask_uri = "data:image/png;base64," + base64.b64encode(
+                _DASH_MASK_PATH.read_bytes()
+            ).decode("ascii")
+        if _DASH_COAST_PATH.exists():
+            coast_uri = "data:image/png;base64," + base64.b64encode(
+                _DASH_COAST_PATH.read_bytes()
+            ).decode("ascii")
+    except Exception:
+        dem_json = "null"
+        terrain_uri = ""
+        mask_uri = ""
+        coast_uri = ""
+    html_doc = (
+        _DASHBOARD_TEMPLATE.replace("__SCRIPT_TAGS__", _dashboard_script_tags())
+        .replace("__GEO_JSON__", json.dumps(geo, ensure_ascii=False))
+        .replace("__DATA_JSON__", json.dumps(payload, ensure_ascii=False))
+        .replace("__DEM_JSON__", dem_json)
+        .replace("__TERRAIN_TEX__", terrain_uri)
+        .replace("__TERRAIN_MASK__", mask_uri)
+        .replace("__COAST_TEX__", coast_uri)
+    )
+    st.markdown(_DASHBOARD_STREAMLIT_CSS, unsafe_allow_html=True)
+    with st.container(key="dash_exit"):
+        if st.button("← 返回工作台", key="dash_exit_btn", width="content"):
+            st.session_state["view_mode"] = "workbench"
+            st.rerun()
+    components.html(html_doc, height=1080, scrolling=False)
+
+
 # ---------- 本地智能问答引擎 ----------
 METRIC_LABELS = {
-    "ph": ("pH", "pH"),
+    "ph": ("pH", ""),
     "al_sat": ("铝饱和度", "%"),
     "health_score": ("健康评分", "分"),
     "soc_g_kg": ("有机碳", "g/kg"),
@@ -400,7 +2097,7 @@ def extract_filters_from_question(question: str, df: pd.DataFrame) -> tuple[pd.D
 def call_llm_answer(question: str, data_summary: str) -> Optional[str]:
     cfg = get_llm_config()
     api_key = cfg.get("api_key", "").strip()
-    if not api_key:
+    if not api_key or api_key == "your_api_key_here":
         return None
 
     system_prompt = (
@@ -443,28 +2140,65 @@ def local_smart_qa(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.Da
 
     sub, filter_notes = extract_filters_from_question(q, df)
 
-    # 1. 具体样点查询
+    if any(k in q for k in ("多期", "不同采样时间", "时间变化", "趋势", "变化趋势", "多时间")):
+        if "sampling_date" not in df.columns:
+            return "当前数据缺少采样时间字段。", None
+        multi_sites = (
+            df.groupby("site_id")["sampling_date"]
+            .nunique()
+            .reset_index(name="date_cnt")
+        )
+        multi_sites = multi_sites[multi_sites["date_cnt"] > 1]
+        if multi_sites.empty:
+            return "当前数据库中每个样点只有 1 个采样时间，尚未形成多期时间序列。", None
+        summary_rows = []
+        for sid in multi_sites["site_id"].head(30):
+            sdf = df[df["site_id"] == sid].sort_values("sampling_date")
+            first_s = sdf.iloc[0]
+            last_s = sdf.iloc[-1]
+            summary_rows.append({
+                "site_id": sid,
+                "sampling_dates": sdf["sampling_date"].nunique(),
+                "first_date": first_s["sampling_date"],
+                "last_date": last_s["sampling_date"],
+                "ph_first": round(float(first_s["ph"]), 2),
+                "ph_last": round(float(last_s["ph"]), 2),
+                "delta_ph": round(float(last_s["ph"]) - float(first_s["ph"]), 2),
+                "al_sat_first": round(float(first_s["al_sat"]), 1),
+                "al_sat_last": round(float(last_s["al_sat"]), 1),
+                "delta_al_sat": round(float(last_s["al_sat"]) - float(first_s["al_sat"]), 1),
+            })
+        summary_df = pd.DataFrame(summary_rows)
+        text = (
+            f"当前库中共有 **{len(multi_sites)}** 个样点包含多期采样时间，"
+            f"最多采样期数为 **{int(multi_sites['date_cnt'].max())}** 期。下面列出部分样点的首末期 pH 与铝饱和度变化："
+        )
+        return text, summary_df
+
     m_site = re.search(r"[sS](\d{3,5})", q)
     if m_site:
         sid = f"S{int(m_site.group(1)):04d}"
-        site_df = df[df["site_id"].astype(str).str.upper() == sid].sort_values("depth_top_cm")
+        site_df = df[df["site_id"].astype(str).str.upper() == sid].sort_values(["sampling_date", "depth_top_cm"])
         if site_df.empty:
             return f"数据库中没有找到样点 `{sid}`。", None
-        photos = find_site_photos(sid, PHOTO_DIR)
+
+        dates = sorted(site_df["sampling_date"].astype(str).unique().tolist()) if "sampling_date" in site_df.columns else []
         first = site_df.iloc[0]
         lines = [
             f"**样点 {sid}**（{first['region']} · {first['landuse']} · 母质：{first['parent_material']}）",
-            f"- 深度层数：{len(site_df)} 层（{site_df['depth_top_cm'].min():.0f}–{site_df['depth_bottom_cm'].max():.0f} cm）",
-            f"- 表层 pH：{float(first['ph']):.2f}（{first['ph_method']}）",
+            f"- 采样期数：{len(dates)} 期（{', '.join(dates) if dates else '未知'}）",
+            f"- 记录数：{len(site_df)} 条，深度范围：{site_df['depth_top_cm'].min():.0f}–{site_df['depth_bottom_cm'].max():.0f} cm",
+            f"- 最早一期表层 pH：{float(first['ph']):.2f}（{first['ph_method']}）",
             f"- 表层交换性 Al：{float(first['ex_al']):.2f} cmol/kg，铝饱和度：{float(first['al_sat']):.1f}%",
             f"- CEC：{float(first['cec']):.2f} cmol/kg，健康评分：{float(first['health_score']):.1f}",
-            f"- 航拍照片：主库 {len(photos)} 张",
         ]
-        show_cols = ["site_id", "layer_no", "depth_top_cm", "depth_bottom_cm", "ph", "ph_method", "ex_al", "cec", "al_sat", "health_score"]
+        show_cols = [
+            "site_id", "sampling_date", "layer_no", "depth_top_cm", "depth_bottom_cm",
+            "ph", "ph_method", "ex_al", "cec", "al_sat", "health_score"
+        ]
         show_cols = [c for c in show_cols if c in site_df.columns]
         return "\n".join(lines), site_df[show_cols]
 
-    # 2. 治理/改良建议
     if any(k in q for k in ("改良", "治理", "建议", "石灰", "怎么调理", "措施")):
         target = sub if not sub.empty else df
         mean_ph = float(target["ph"].mean())
@@ -475,13 +2209,12 @@ def local_smart_qa(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.Da
             f"**{scope}酸化治理与改良建议**（样本记录 {len(target)} 条）",
             f"- 当前均值：pH {mean_ph:.2f}，铝饱和度 {mean_al:.1f}%，铝饱和度>23.5% 的记录 {high_al_cnt} 条。",
             "- **优先治理单元**：pH < 4.5 或铝饱和度 > 23.5% 的表土样点，建议列为首批石灰/白云石调酸对象。",
-            "- **调酸措施**：施用农用石灰或白云石粉，结合有机肥/生物炭/秸秆还田，提升交换性钙镁并降低交换性铝；避免单次过量导致微量元素固定。",
-            "- **农艺配套**：酸性缺磷地块采用磷肥条施/穴施或与有机物料配施，减少铁铝固定；选择耐铝作物品种（如部分木薯、茶树、特定牧草）并配套深松改土。",
-            "- **动态监测**：治理后按 1–2 年周期复测表层 pH、交换性 Al 与铝饱和度，在数据库中持续追踪变化。",
+            "- **调酸措施**：施用农用石灰或白云石粉，结合有机肥/生物炭/秸秆还田，提升交换性钙镁并降低交换性铝。",
+            "- **农艺配套**：酸性缺磷地块采用磷肥条施/穴施或与有机物料配施；选择耐铝作物品种并配套深松改土。",
+            "- **动态监测**：治理后按 1–2 年周期复测表层 pH、交换性 Al 与铝饱和度，持续追踪变化。",
         ]
         return "\n".join(suggestions), None
 
-    # 3. 条件筛选（高于/低于/超过/小于 数值）
     num_match = re.search(r"(\d+(?:\.\d+)?)", q)
     metric_col = parse_metric(q)
     if num_match and metric_col and any(
@@ -499,12 +2232,14 @@ def local_smart_qa(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.Da
             f"在{'、'.join(filter_notes) if filter_notes else '全库'}中，"
             f"**{label} {'>' if is_gt else '<'} {val}{unit}** 的记录有 **{len(hit)}** 条，涉及 **{site_cnt}** 个样点。"
         )
-        show_cols = ["site_id", "region", "landuse", "depth_top_cm", "ph", "ph_method", "al_sat", "health_score"]
+        show_cols = [
+            "site_id", "sampling_date", "region", "landuse", "depth_top_cm",
+            "ph", "ph_method", "al_sat", "health_score"
+        ]
         show_cols = [c for c in show_cols if c in hit.columns]
         return text, hit[show_cols].sort_values(metric_col, ascending=not is_gt).head(50)
 
-    # 4. 区域 / 土地利用 对比与排名
-    if any(k in q for k in ("哪个区域", "对比", "排名", "最高", "最低", "平均", "均值", "概况", "概况".replace("概况", "汇总"))):
+    if any(k in q for k in ("哪个区域", "对比", "排名", "最高", "最低", "平均", "均值", "汇总")):
         group_col = "region"
         if any(lu.lower() in q_low for lu in df["landuse"].dropna().unique()):
             group_col = "landuse"
@@ -542,7 +2277,6 @@ def local_smart_qa(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.Da
         )
         return text, agg
 
-    # 5. 总体概况
     if any(k in q for k in ("总体", "总览", "概况", "现状", "多少", "风险", "酸")):
         target = sub if not sub.empty else df
         n_rec = len(target)
@@ -567,7 +2301,7 @@ def local_smart_qa(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.Da
         "- `数据库总体酸度情况怎么样`\n"
         "- `五指山的平均pH是多少` / `哪个区域健康评分最高`\n"
         "- `pH低于4.5的样点有哪些` / `铝饱和度超过20%的样点`\n"
-        "- `S0059的详细信息` / `S0059有照片吗`\n"
+        "- `S0059的详细信息` / `哪些样点有多期采样时间`\n"
         "- `pH低于4.5怎么改良` / `五指山酸化治理建议`",
         None,
     )
@@ -586,10 +2320,21 @@ def build_data_summary_for_llm(df: pd.DataFrame, question: str) -> str:
         )
         .round(2)
     )
+    multi_date_sites = (
+        int(
+            target.groupby("site_id")["sampling_date"]
+            .nunique()
+            .gt(1)
+            .sum()
+        )
+        if "sampling_date" in target.columns
+        else 0
+    )
     return json.dumps(
         {
             "filtered_records": len(target),
             "unique_sites": int(target["site_id"].nunique()),
+            "multi_sampling_sites": multi_date_sites,
             "mean_ph": round(float(target["ph"].mean()), 2),
             "mean_al_sat": round(float(target["al_sat"].mean()), 2),
             "mean_health": round(float(target["health_score"].mean()), 2),
@@ -609,8 +2354,9 @@ def answer_question(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.D
     return local_smart_qa(question, df)
 
 
-def build_hover_html(row: pd.Series) -> str:
+def build_hover_html(row: pd.Series, period_idx: int = 1, period_total: int = 1) -> str:
     site_id = str(row["site_id"])
+    sampling_date = str(row.get("sampling_date", "未知"))
     region = html.escape(str(row.get("region", "")))
     landuse = html.escape(str(row.get("landuse", "")))
     ph = float(row["ph"]) if pd.notna(row.get("ph")) else np.nan
@@ -618,14 +2364,14 @@ def build_hover_html(row: pd.Series) -> str:
     al_sat = float(row["al_sat"]) if pd.notna(row.get("al_sat")) else np.nan
     health = float(row["health_score"]) if pd.notna(row.get("health_score")) else np.nan
 
-    photos = find_site_photos(site_id, PHOTO_DIR)
+    photos = find_site_photos(site_id, PHOTO_DIR, sampling_date=sampling_date)
     photo_html = ""
     if photos:
         for p in photos[:2]:
             uri = encode_photo_data_uri(str(p), p.stat().st_mtime)
             photo_html += (
                 f'<img src="{uri}" '
-                f'style="width:100%; max-height:150px; object-fit:cover; '
+                f'style="width:100%; max-height:140px; object-fit:cover; '
                 f'border-radius:6px; margin-top:6px; display:block;" />'
             )
         if len(photos) > 2:
@@ -639,9 +2385,18 @@ def build_hover_html(row: pd.Series) -> str:
             '暂无航拍照片</div>'
         )
 
+    period_badge = (
+        f'<div style="font-size:11px; color:#0ea5e9; margin-bottom:3px;">'
+        f'第 {period_idx}/{period_total} 期采样</div>'
+        if period_total > 1
+        else ""
+    )
+
     return f"""
-    <div style="width:220px; font-family:Microsoft YaHei, sans-serif; line-height:1.45;">
-      <div style="font-size:14px; font-weight:700; margin-bottom:3px;">样点 {html.escape(site_id)}</div>
+    <div style="width:230px; font-family:Microsoft YaHei, sans-serif; line-height:1.45;">
+      <div style="font-size:14px; font-weight:700; margin-bottom:2px;">样点 {html.escape(site_id)}</div>
+      {period_badge}
+      <div style="font-size:12px; color:#0ea5e9; margin-bottom:4px;">📅 {html.escape(sampling_date)}</div>
       <div style="font-size:12px; color:#555; margin-bottom:5px;">{region} · {landuse}</div>
       <div style="font-size:12px;">
         pH：<b>{ph:.2f}</b>（{ph_method}）<br/>
@@ -672,6 +2427,8 @@ def approve_staging_to_master(reviewer: str) -> tuple[int, int]:
             return 0, 0
 
     master_df = pd.read_parquet(DATA_PATH)
+    if "sampling_date" not in master_df.columns:
+        master_df["sampling_date"] = ""
     master_cols = list(master_df.columns)
 
     loaded_count = 0
@@ -692,6 +2449,9 @@ def approve_staging_to_master(reviewer: str) -> tuple[int, int]:
             if "p_method" not in rec:
                 rec["p_method"] = None
 
+            sampling_date = str(rec.get("sampling_date", "") or date.today().isoformat())
+            rec["sampling_date"] = sampling_date
+
             ph_val = float(rec["ph"])
             al_sat_val = float(rec["al_sat"]) if pd.notna(rec.get("al_sat")) else 0.0
             if "health_score" not in rec or pd.isna(rec.get("health_score")):
@@ -702,6 +2462,7 @@ def approve_staging_to_master(reviewer: str) -> tuple[int, int]:
 
             existing_mask = (
                 (master_df["site_id"].astype(str) == site_id)
+                & (master_df["sampling_date"].astype(str) == sampling_date)
                 & (master_df["depth_top_cm"].astype(float) == depth_top)
             )
 
@@ -711,10 +2472,13 @@ def approve_staging_to_master(reviewer: str) -> tuple[int, int]:
                         master_df.loc[existing_mask, col] = rec[col]
                 action = "更新"
             else:
-                same_site = master_df[master_df["site_id"].astype(str) == site_id]
+                same_site_date = master_df[
+                    (master_df["site_id"].astype(str) == site_id)
+                    & (master_df["sampling_date"].astype(str) == sampling_date)
+                ]
                 next_layer = (
-                    int(same_site["layer_no"].max()) + 1
-                    if len(same_site) > 0 and pd.notna(same_site["layer_no"].max())
+                    int(same_site_date["layer_no"].max()) + 1
+                    if len(same_site_date) > 0 and pd.notna(same_site_date["layer_no"].max())
                     else 1
                 )
                 rec["layer_no"] = next_layer
@@ -742,7 +2506,9 @@ def approve_staging_to_master(reviewer: str) -> tuple[int, int]:
             audit_rows.append({
                 "审核时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "审核人": reviewer,
+                "提交人": rec.get("submitted_by", ""),
                 "site_id": site_id,
+                "sampling_date": sampling_date,
                 "region": rec.get("region"),
                 "depth_top_cm": depth_top,
                 "ph": rec.get("ph"),
@@ -763,7 +2529,9 @@ def approve_staging_to_master(reviewer: str) -> tuple[int, int]:
                 audit_rows.append({
                     "审核时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "审核人": reviewer,
+                    "提交人": str(prow.get("submitted_by", "")),
                     "site_id": site_id,
+                    "sampling_date": str(prow.get("sampling_date", "")),
                     "region": "",
                     "depth_top_cm": np.nan,
                     "ph": np.nan,
@@ -811,23 +2579,462 @@ if not DATA_PATH.exists():
     st.error("未找到 data/standardized/soil.parquet，请先运行 python generate_sample_data.py")
     st.stop()
 
+ensure_users_file()
 logo_path = get_logo_path()
 df = load_data()
+if "sampling_date" not in df.columns:
+    df["sampling_date"] = ""
+
 st.session_state.setdefault("selected_site", None)
+st.session_state.setdefault("selected_sampling_date", None)
 st.session_state.setdefault("is_admin", False)
 st.session_state.setdefault("upload_nonce", 0)
 st.session_state.setdefault("qa_messages", [])
+st.session_state.setdefault("current_user", None)
 
-# ---------- 侧边栏 ----------
+# ---------- 动态主题 CSS ----------
+bg_rgba = hex_to_rgba(st.session_state["bg_color"], st.session_state["bg_alpha"])
+sidebar_rgba = hex_to_rgba(st.session_state["sidebar_color"], st.session_state["sidebar_alpha"])
+card_rgba = hex_to_rgba(st.session_state["card_color"], st.session_state["card_alpha"])
+canvas_top = st.session_state["canvas_top"]
+canvas_bottom = st.session_state["canvas_bottom"]
+blur_px = int(st.session_state["glass_blur"])
+text_mode_val = st.session_state["text_mode"]
+
+page_rgb = blend_rgb(
+    st.session_state["bg_color"],
+    float(st.session_state["bg_alpha"]),
+    "#ffffff",
+    0.0,
+    canvas_top,
+    canvas_bottom,
+)
+sidebar_rgb = blend_rgb(
+    st.session_state["sidebar_color"],
+    float(st.session_state["sidebar_alpha"]),
+    st.session_state["bg_color"],
+    float(st.session_state["bg_alpha"]),
+    canvas_top,
+    canvas_bottom,
+)
+card_rgb = blend_rgb(
+    st.session_state["card_color"],
+    float(st.session_state["card_alpha"]),
+    st.session_state["bg_color"],
+    float(st.session_state["bg_alpha"]),
+    canvas_top,
+    canvas_bottom,
+)
+
+page_lum = rgb_luminance(page_rgb)
+sidebar_lum = rgb_luminance(sidebar_rgb)
+card_lum = rgb_luminance(card_rgb)
+
+text_color = contrast_text_color(page_lum, text_mode_val)
+sidebar_text_color = contrast_text_color(sidebar_lum, text_mode_val)
+card_text_color = contrast_text_color(card_lum, text_mode_val)
+
+page_is_light_text = text_color.lower() in ("#f8fafc", "#ffffff")
+sidebar_is_light_text = sidebar_text_color.lower() in ("#f8fafc", "#ffffff")
+card_is_light_text = card_text_color.lower() in ("#f8fafc", "#ffffff")
+
+border_rgba = "rgba(56, 189, 248, 0.35)" if page_is_light_text else "rgba(15, 23, 42, 0.14)"
+sidebar_border_rgba = "rgba(56, 189, 248, 0.32)" if sidebar_is_light_text else "rgba(15, 23, 42, 0.14)"
+card_border_rgba = "rgba(56, 189, 248, 0.32)" if card_is_light_text else "rgba(15, 23, 42, 0.14)"
+
+page_muted = "rgba(226, 232, 240, 0.78)" if page_is_light_text else "rgba(17, 24, 39, 0.72)"
+sidebar_muted = "rgba(226, 232, 240, 0.78)" if sidebar_is_light_text else "rgba(17, 24, 39, 0.72)"
+card_muted = "rgba(226, 232, 240, 0.72)" if card_is_light_text else "rgba(17, 24, 39, 0.68)"
+
+st.markdown(
+    f"""
+    <style>
+    [data-testid="stHeader"] {{
+        background: transparent !important;
+    }}
+    .stApp {{
+        background: linear-gradient(135deg, {canvas_top} 0%, {canvas_bottom} 100%) !important;
+    }}
+    [data-testid="stAppViewContainer"] {{
+        background-color: {bg_rgba} !important;
+        backdrop-filter: blur({blur_px}px);
+    }}
+    .main .block-container {{
+        background: transparent !important;
+        padding-top: 0.8rem !important;
+        padding-bottom: 1.5rem !important;
+        max-width: 100% !important;
+    }}
+    [data-testid="stSidebar"] {{
+        background-color: {sidebar_rgba} !important;
+        backdrop-filter: blur({blur_px}px);
+        border-right: 1px solid {sidebar_border_rgba} !important;
+    }}
+    [data-testid="stSidebar"] > div:first-child,
+    [data-testid="stSidebarContent"] {{
+        background-color: transparent !important;
+    }}
+    [data-testid="stSidebarHeader"] {{
+        padding: 0.2rem 0.35rem !important;
+        height: auto !important;
+        min-height: 1.4rem !important;
+    }}
+    [data-testid="stSidebarUserContent"] {{
+        padding-top: 0.2rem !important;
+        padding-left: 0.35rem !important;
+        padding-right: 0.35rem !important;
+    }}
+    .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6 {{
+        color: {text_color} !important;
+    }}
+    [data-testid="stAppViewContainer"] > section > div > div > div p,
+    [data-testid="stAppViewContainer"] > section > div > div > div label,
+    [data-testid="stAppViewContainer"] > section > div > div > div .stMarkdown,
+    [data-testid="stAppViewContainer"] > section > div > div > div li,
+    [data-testid="stAppViewContainer"] > section > div > div > div strong {{
+        color: {text_color} !important;
+    }}
+    [data-testid="stCaptionContainer"], .stCaption, small {{
+        color: {page_muted} !important;
+    }}
+    [data-testid="stSidebar"] h1,
+    [data-testid="stSidebar"] h2,
+    [data-testid="stSidebar"] h3,
+    [data-testid="stSidebar"] h4,
+    [data-testid="stSidebar"] p,
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] .stMarkdown,
+    [data-testid="stSidebar"] li,
+    [data-testid="stSidebar"] strong {{
+        color: {sidebar_text_color} !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
+    [data-testid="stSidebar"] small {{
+        color: {sidebar_muted} !important;
+    }}
+    [data-testid="stVerticalBlockBorderWrapper"],
+    [data-testid="stPopoverBody"] {{
+        background-color: {card_rgba} !important;
+        border: 1px solid {card_border_rgba} !important;
+        border-radius: 12px !important;
+    }}
+    [data-testid="stVerticalBlockBorderWrapper"] {{
+        padding: 0.7rem 0.85rem !important;
+        box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08) !important;
+    }}
+    [data-testid="stPopoverBody"] {{
+        padding: 0.8rem !important;
+    }}
+    [data-testid="stPopoverBody"] p,
+    [data-testid="stPopoverBody"] label,
+    [data-testid="stPopoverBody"] .stMarkdown,
+    [data-testid="stPopoverBody"] strong {{
+        color: {card_text_color} !important;
+    }}
+    [data-testid="stMetric"],
+    [data-testid="stExpander"],
+    div[data-testid="stForm"],
+    [data-testid="stDataFrame"],
+    [data-testid="stChatMessage"] {{
+        background-color: {card_rgba} !important;
+        border: 1px solid {card_border_rgba} !important;
+        border-radius: 10px !important;
+    }}
+    [data-testid="stExpander"] details {{
+        background-color: transparent !important;
+    }}
+    [data-testid="stMetric"] {{
+        padding: 0.45rem 0.65rem !important;
+    }}
+    [data-testid="stMetricLabel"] p,
+    [data-testid="stMetricValue"],
+    [data-testid="stMetricDelta"],
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] summary p,
+    [data-testid="stExpander"] summary svg,
+    [data-testid="stChatMessage"] p,
+    [data-testid="stChatMessage"] li,
+    [data-testid="stChatMessage"] strong,
+    div[data-testid="stForm"] label,
+    div[data-testid="stForm"] p {{
+        color: {card_text_color} !important;
+        fill: {card_text_color} !important;
+    }}
+    div[data-baseweb="input"],
+    div[data-baseweb="base-input"],
+    div[data-baseweb="input"] > div,
+    input,
+    textarea {{
+        background-color: {card_rgba} !important;
+        color: {card_text_color} !important;
+        border-color: {card_border_rgba} !important;
+        -webkit-text-fill-color: {card_text_color} !important;
+    }}
+    input::placeholder,
+    textarea::placeholder {{
+        color: {card_muted} !important;
+        opacity: 1 !important;
+    }}
+    [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+    [data-testid="stMultiSelect"] div[data-baseweb="select"] > div,
+    div[data-baseweb="select"] > div,
+    div[data-baseweb="select"] div[data-baseweb="input"],
+    div[data-baseweb="select"] div[data-baseweb="base-input"] {{
+        background-color: {card_rgba} !important;
+        color: {card_text_color} !important;
+        border-color: {card_border_rgba} !important;
+    }}
+    div[data-baseweb="select"] span,
+    div[data-baseweb="select"] div,
+    div[data-baseweb="select"] input {{
+        color: {card_text_color} !important;
+    }}
+    div[data-baseweb="select"] svg {{
+        fill: {card_text_color} !important;
+        color: {card_text_color} !important;
+    }}
+    span[data-baseweb="tag"] {{
+        background-color: #0ea5e9 !important;
+        color: #ffffff !important;
+    }}
+    span[data-baseweb="tag"] span,
+    span[data-baseweb="tag"] svg {{
+        color: #ffffff !important;
+        fill: #ffffff !important;
+    }}
+    div[data-baseweb="popover"],
+    div[data-baseweb="popover"] ul,
+    div[data-baseweb="popover"] li,
+    div[role="listbox"],
+    div[role="option"] {{
+        background-color: {card_rgba} !important;
+        color: {card_text_color} !important;
+    }}
+    button[kind="secondary"],
+    button[kind="secondaryFormSubmit"],
+    [data-testid="stBaseButton-secondary"],
+    [data-testid="stBaseButton-secondaryFormSubmit"],
+    .stButton > button,
+    .stDownloadButton > button {{
+        background-color: {card_rgba} !important;
+        color: {card_text_color} !important;
+        border: 1px solid {card_border_rgba} !important;
+        border-radius: 8px !important;
+    }}
+    button[kind="secondary"] p,
+    button[kind="secondary"] span,
+    button[kind="secondary"] div,
+    button[kind="secondaryFormSubmit"] p,
+    [data-testid="stBaseButton-secondary"] p,
+    [data-testid="stBaseButton-secondaryFormSubmit"] p,
+    .stButton > button p,
+    .stDownloadButton > button p {{
+        color: {card_text_color} !important;
+    }}
+    button[kind="primary"],
+    [data-testid="stBaseButton-primary"],
+    [data-testid="stBaseButton-primaryFormSubmit"] {{
+        background-color: #0ea5e9 !important;
+        color: #ffffff !important;
+        border: 1px solid #0ea5e9 !important;
+        border-radius: 8px !important;
+    }}
+    button[kind="primary"] p,
+    button[kind="primary"] span,
+    button[kind="primary"] div,
+    [data-testid="stBaseButton-primary"] p,
+    [data-testid="stBaseButton-primaryFormSubmit"] p {{
+        color: #ffffff !important;
+    }}
+    [data-testid="stFileUploader"],
+    [data-testid="stFileUploaderDropzone"] {{
+        background-color: {card_rgba} !important;
+        border-color: {card_border_rgba} !important;
+        color: {card_text_color} !important;
+    }}
+    [data-testid="stFileUploaderDropzone"] * {{
+        color: {card_text_color} !important;
+    }}
+    .motto-badge {{
+        display: inline-block;
+        padding: 0.35rem 0.75rem;
+        border-radius: 999px;
+        background-color: {card_rgba};
+        border: 1px solid {card_border_rgba};
+        color: {text_color};
+        font-size: 0.92rem;
+        margin-bottom: 0.4rem;
+    }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------- 登录 / 注册页（含海南岛 3D 地图模块） ----------
+def render_auth_page() -> None:
+    # 顶部品牌栏
+    header_left, header_right = st.columns([1.2, 2.8])
+    with header_left:
+        if logo_path is not None:
+            st.image(str(logo_path), width="stretch")
+    with header_right:
+        st.markdown(
+            "<h1 style='margin-bottom:0.15rem; color:#f8fafc;'>热带酸性土壤健康专项数据库</h1>"
+            "<div style='color:#7dd3fc; font-size:0.95rem;'>海南岛 3D 土壤健康空间驾驶舱 · 请登录或注册账号进入系统</div>",
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("<div style='height:0.4rem;'></div>", unsafe_allow_html=True)
+
+    col_3d, col_auth = st.columns([1.6, 1.0], gap="medium")
+
+    with col_3d:
+        render_hainan_3d_map(df)
+
+    with col_auth:
+        with st.container(border=True):
+            st.markdown("### 🔐 系统登录 / 注册")
+            st.caption(
+                "默认管理员：`admin` / 密码同 secrets.toml 中 ADMIN_PASSWORD（默认 `soil2026`）"
+            )
+
+            tab_login, tab_register = st.tabs(["登录", "注册新用户"])
+
+            with tab_login:
+                with st.form("login_form"):
+                    login_user = st.text_input("用户名", placeholder="admin 或你的用户名")
+                    login_pwd = st.text_input("密码", type="password")
+                    submitted = st.form_submit_button("登录进入系统", type="primary", width="stretch")
+                if submitted:
+                    user = verify_user(login_user, login_pwd)
+                    if user is None:
+                        st.error("用户名或密码错误，或账号已停用。")
+                    else:
+                        st.session_state["current_user"] = user
+                        st.session_state["is_admin"] = user.get("role") in ("admin", "reviewer")
+                        st.session_state["flash_msg"] = (
+                            f"欢迎回来，{user['username']}（{user['role']}）。"
+                            + (f" 座右铭：{user.get('motto', '')}" if user.get("motto") else "")
+                        )
+                        st.rerun()
+
+            with tab_register:
+                with st.form("register_form"):
+                    reg_user = st.text_input("新用户名（至少 3 位）")
+                    reg_pwd = st.text_input("新密码（至少 6 位）", type="password")
+                    reg_pwd2 = st.text_input("确认密码", type="password")
+                    reg_motto = st.text_input(
+                        "个人座右铭（选填，最多 80 字）",
+                        placeholder="例如：精准诊断酸化，守护热带农田",
+                    )
+                    reg_role = st.selectbox(
+                        "注册角色",
+                        ["普通用户（member）", "审核员（reviewer）", "管理员（admin）"],
+                    )
+                    invite_code = st.text_input(
+                        "审核/管理员邀请码（仅选后两项时填写）",
+                        type="password",
+                    )
+                    reg_submit = st.form_submit_button("注册账号", width="stretch")
+
+                if reg_submit:
+                    if reg_pwd != reg_pwd2:
+                        st.error("两次输入的密码不一致。")
+                    else:
+                        role_value = "member"
+                        if reg_role.startswith("审核员"):
+                            role_value = "reviewer"
+                        elif reg_role.startswith("管理员"):
+                            role_value = "admin"
+
+                        if role_value in ("reviewer", "admin"):
+                            if not hmac.compare_digest(str(invite_code), str(get_admin_password())):
+                                st.error("邀请码错误，无法注册为审核员/管理员。")
+                                st.stop()
+
+                        ok, msg = register_user(reg_user, reg_pwd, role_value, reg_motto)
+                        if ok:
+                            st.success(msg + " 请切换到登录页登录。")
+                        else:
+                            st.error(msg)
+
+
+if st.session_state.get("current_user") is None:
+    render_auth_page()
+    st.stop()
+
+current_user: dict[str, str] = st.session_state["current_user"]
+current_username = current_user.get("username", "guest")
+current_role = current_user.get("role", "member")
+current_motto = current_user.get("motto", "")
+is_privileged_role = current_role in ("admin", "reviewer")
+
+all_sampling_dates = sorted(
+    [d for d in df["sampling_date"].dropna().astype(str).unique().tolist() if d.strip()]
+)
+
+st.session_state.setdefault("view_mode", "workbench")
+if st.session_state.get("view_mode") == "dashboard":
+    render_dashboard_page(df, current_username, current_motto)
+    st.stop()
+
+# ---------- 左侧边栏 ----------
 with st.sidebar:
     if logo_path is not None:
         st.image(str(logo_path), width="stretch")
-        st.markdown("<div style='height:0.3rem;'></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height:0.25rem;'></div>", unsafe_allow_html=True)
+
+    with st.container(border=True):
+        role_cn = {"admin": "管理员", "reviewer": "审核员", "member": "普通用户"}.get(current_role, current_role)
+        st.markdown(f"**👤 {html.escape(current_username)}**")
+        st.caption(f"角色：{role_cn}")
+        motto_display = current_motto.strip() if current_motto and current_motto.strip() else "暂未设置座右铭"
+        st.markdown(f"📜 座右铭：*{html.escape(motto_display)}*")
+        st.markdown("<div style='height:0.25rem;'></div>", unsafe_allow_html=True)
+        if st.button("🖥️ 总览大屏", key="open_dashboard_btn", type="primary", width="stretch"):
+            st.session_state["view_mode"] = "dashboard"
+            st.rerun()
+
+        with st.popover("✏️ 修改用户名 / 座右铭", width="stretch"):
+            with st.form("profile_update_form"):
+                new_username = st.text_input("新用户名（至少 3 位）", value=current_username)
+                new_motto = st.text_input(
+                    "个人座右铭（最多 80 字）",
+                    value=current_motto,
+                    placeholder="输入你的座右铭，留空则清除",
+                )
+                save_profile = st.form_submit_button("保存修改", type="primary", width="stretch")
+            if save_profile:
+                ok, msg, updated_user = update_user_profile(current_username, new_username, new_motto)
+                if ok and updated_user is not None:
+                    st.session_state["current_user"] = updated_user
+                    st.session_state["flash_msg"] = f"资料已更新：用户名 `{updated_user['username']}`。"
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+        if st.button("退出登录", key="logout_btn", width="stretch"):
+            st.session_state["current_user"] = None
+            st.session_state["is_admin"] = False
+            st.session_state["selected_site"] = None
+            st.session_state["selected_sampling_date"] = None
+            st.rerun()
 
     st.header("筛选条件")
     regions = st.multiselect("区域", sorted(df["region"].dropna().unique()))
     landuse = st.multiselect("土地利用", sorted(df["landuse"].dropna().unique()))
     methods = st.multiselect("pH 测定方法", sorted(df["ph_method"].dropna().unique()))
+    selected_dates = st.multiselect(
+        "采样时间（可多选，空=全部）",
+        all_sampling_dates,
+        help="选择特定采样时间；同一点位不同采样时间会以多期偏移点显示在地图上。",
+    )
+    map_time_mode = st.radio(
+        "地图时间显示模式",
+        ["全部采样时间（多期对比）", "仅显示最新采样时间"],
+        horizontal=False,
+    )
     ph_range = st.slider("pH 范围", 3.8, 7.2, (4.2, 6.5), 0.1)
     depth_max = st.slider("深度上限 (cm)", 0, 100, 60, 10)
     color_by = st.selectbox(
@@ -840,7 +3047,7 @@ with st.sidebar:
     with st.expander("🎨 背景颜色与透明度设置", expanded=False):
         preset = st.selectbox(
             "快速预设",
-            ["默认浅色", "农田浅绿半透", "深色半透明", "暖土半透明"],
+            ["默认浅色", "农田浅绿半透", "深色科技大屏", "暖土半透明"],
             key="theme_preset_selector",
         )
         if st.button("应用预设", key="apply_preset_btn"):
@@ -877,6 +3084,9 @@ with st.sidebar:
     st.divider()
     st.caption(f"全库记录数：{len(df)}")
     st.caption(f"样点数：{df['site_id'].nunique()}")
+    multi_date_site_cnt = int(df.groupby("site_id")["sampling_date"].nunique().gt(1).sum())
+    st.caption(f"多期采样样点：{multi_date_site_cnt} 个")
+    st.caption(f"采样时间期数：{len(all_sampling_dates)} 期")
 
     main_photo_total = len([p for p in PHOTO_DIR.iterdir() if p.is_file()]) if PHOTO_DIR.exists() else 0
     staged_photo_total = len([p for p in STAGING_PHOTO_DIR.iterdir() if p.is_file()]) if STAGING_PHOTO_DIR.exists() else 0
@@ -894,122 +3104,29 @@ with st.sidebar:
 
     st.divider()
     if st.session_state.get("is_admin"):
-        st.success("🔓 已解锁审核权限")
-        if st.button("退出审核模式"):
+        st.success("🔓 审核权限已解锁")
+        if st.button("锁定审核模式"):
             st.session_state["is_admin"] = False
             st.rerun()
     else:
-        st.caption("🔒 当前为普通浏览/采集模式")
-        st.caption("审核入库需输入密码解锁")
+        if is_privileged_role:
+            st.info("当前角色具备审核权限")
+            if st.button("解锁审核模式", type="primary"):
+                st.session_state["is_admin"] = True
+                st.rerun()
+        else:
+            st.caption("🔒 当前为普通浏览/采集模式")
+            st.caption("审核入库需审核员/管理员或输入审核密码")
 
-# ---------- 动态主题 CSS ----------
-bg_rgba = hex_to_rgba(st.session_state["bg_color"], st.session_state["bg_alpha"])
-sidebar_rgba = hex_to_rgba(st.session_state["sidebar_color"], st.session_state["sidebar_alpha"])
-card_rgba = hex_to_rgba(st.session_state["card_color"], st.session_state["card_alpha"])
-canvas_top = st.session_state["canvas_top"]
-canvas_bottom = st.session_state["canvas_bottom"]
-blur_px = int(st.session_state["glass_blur"])
-
-lum = perceived_luminance(
-    st.session_state["bg_color"],
-    float(st.session_state["bg_alpha"]),
-    canvas_top,
-    canvas_bottom,
-)
-
-text_mode_val = st.session_state["text_mode"]
-if text_mode_val == "强制深色文字":
-    text_color = "#111827"
-elif text_mode_val == "强制浅色文字":
-    text_color = "#f8fafc"
-else:
-    text_color = "#111827" if lum > 0.52 else "#f8fafc"
-
-is_light_text = text_color.lower() in ("#f8fafc", "#ffffff")
-border_rgba = "rgba(255, 255, 255, 0.22)" if is_light_text else "rgba(15, 23, 42, 0.14)"
-muted_text = "rgba(248, 250, 252, 0.78)" if is_light_text else "rgba(17, 24, 39, 0.72)"
-
+# ---------- 顶部标题与用户座右铭 ----------
+st.title("热带酸性土壤健康专项数据库 v2026.1")
+motto_banner = current_motto.strip() if current_motto and current_motto.strip() else "暂未设置座右铭（点击左侧 ✏️ 修改）"
 st.markdown(
-    f"""
-    <style>
-    [data-testid="stHeader"] {{
-        background: transparent !important;
-    }}
-    .stApp {{
-        background: linear-gradient(135deg, {canvas_top} 0%, {canvas_bottom} 100%) !important;
-    }}
-    [data-testid="stAppViewContainer"] {{
-        background-color: {bg_rgba} !important;
-        backdrop-filter: blur({blur_px}px);
-    }}
-    .main .block-container {{
-        background: transparent !important;
-    }}
-    [data-testid="stSidebar"] {{
-        background-color: {sidebar_rgba} !important;
-        backdrop-filter: blur({blur_px}px);
-        border-right: 1px solid {border_rgba} !important;
-    }}
-    [data-testid="stSidebar"] > div:first-child,
-    [data-testid="stSidebarContent"] {{
-        background-color: transparent !important;
-    }}
-    [data-testid="stSidebarHeader"] {{
-        padding: 0.25rem 0.35rem !important;
-        height: auto !important;
-        min-height: 1.6rem !important;
-    }}
-    [data-testid="stSidebarUserContent"] {{
-        padding-top: 0.25rem !important;
-        padding-left: 0.35rem !important;
-        padding-right: 0.35rem !important;
-    }}
-    [data-testid="stMetric"],
-    [data-testid="stExpander"],
-    [data-testid="stVerticalBlockBorderWrapper"],
-    div[data-testid="stForm"],
-    [data-testid="stDataFrame"],
-    [data-testid="stChatMessage"] {{
-        background-color: {card_rgba} !important;
-        border: 1px solid {border_rgba} !important;
-        border-radius: 10px !important;
-    }}
-    [data-testid="stExpander"] details {{
-        background-color: transparent !important;
-    }}
-    [data-testid="stMetric"] {{
-        padding: 0.55rem 0.75rem !important;
-    }}
-    div[data-baseweb="select"] > div,
-    div[data-baseweb="input"] > div,
-    div[data-baseweb="base-input"],
-    textarea {{
-        background-color: {card_rgba} !important;
-        color: {text_color} !important;
-        border-color: {border_rgba} !important;
-    }}
-    .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
-    .stApp p, .stApp label, .stApp .stMarkdown,
-    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2,
-    [data-testid="stSidebar"] h3, [data-testid="stSidebar"] h4,
-    [data-testid="stSidebar"] p, [data-testid="stSidebar"] label {{
-        color: {text_color} !important;
-    }}
-    [data-testid="stCaptionContainer"], .stCaption, small {{
-        color: {muted_text} !important;
-    }}
-    button[kind="primary"] {{
-        color: #ffffff !important;
-    }}
-    </style>
-    """,
+    f"<div class='motto-badge'>👤 当前用户：<b>{html.escape(current_username)}</b> &nbsp;|&nbsp; "
+    f"📜 座右铭：<i>{html.escape(motto_banner)}</i></div>",
     unsafe_allow_html=True,
 )
-
-st.title("热带酸性土壤健康专项数据库 v2026.1（模拟样本）")
-st.caption(
-    "当前为随机生成的演示数据，非真实观测；替换 data/standardized/soil.parquet 即可接入真实数据。"
-)
+st.caption("开放共享 · 动态更新 · 多期时间序列 · 空间诊断 · 智能问答（当前为模拟数据，替换 soil.parquet 即可接入真实数据）")
 
 if st.session_state.get("flash_msg"):
     st.success(st.session_state.pop("flash_msg"))
@@ -1021,18 +3138,27 @@ if landuse:
     mask &= df["landuse"].isin(landuse)
 if methods:
     mask &= df["ph_method"].isin(methods)
+if selected_dates:
+    mask &= df["sampling_date"].astype(str).isin(selected_dates)
 
 sub = df[mask].copy()
 sub["_row_key"] = sub.index
 
-# ---------- 智能问答助手 ----------
-with st.expander("🤖 智能问答助手（土壤诊断 / 数据查询）", expanded=False):
-    st.caption("支持自然语言查询数据统计、样点详情、条件筛选及酸化治理建议；未配置大模型时默认使用本地智能解析。")
+if map_time_mode == "仅显示最新采样时间" and not sub.empty:
+    latest_date_per_site = sub.groupby("site_id")["sampling_date"].transform("max").astype(str)
+    sub_map_source = sub[sub["sampling_date"].astype(str) == latest_date_per_site].copy()
+else:
+    sub_map_source = sub.copy()
+
+# ---------- 上方：智能问答 ----------
+with st.container(border=True):
+    st.subheader("🤖 智能问答助手（土壤诊断 / 数据查询）")
+    st.caption("支持自然语言查询总体概况、区域对比、条件筛选、单点详情、多期采样时间趋势及酸化改良建议。")
 
     quick_cols = st.columns(4)
     quick_questions = [
         "数据库总体酸度情况怎么样",
-        "哪个区域pH最低",
+        "哪些样点有多期采样时间",
         "铝饱和度超过20%的样点有哪些",
         "pH低于4.5怎么改良",
     ]
@@ -1047,17 +3173,17 @@ with st.expander("🤖 智能问答助手（土壤诊断 / 数据查询）", exp
             })
             st.rerun()
 
-    for msg in st.session_state["qa_messages"][-6:]:
+    for msg in st.session_state["qa_messages"][-4:]:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg.get("table"):
                 st.dataframe(pd.DataFrame(msg["table"]), width="stretch", hide_index=True)
 
     with st.form("qa_form", clear_on_submit=True):
-        qc1, qc2 = st.columns([4.5, 1])
+        qc1, qc2 = st.columns([5, 1])
         user_q = qc1.text_input(
             "输入问题",
-            placeholder="例如：五指山的平均pH是多少 / S0059的详情 / 铝饱和度超过20%的样点",
+            placeholder="例如：五指山的平均pH是多少 / S0059的详情 / 哪些样点有多期采样时间",
             label_visibility="collapsed",
         )
         ask_submitted = qc2.form_submit_button("提问", type="primary", width="stretch")
@@ -1077,230 +3203,596 @@ with st.expander("🤖 智能问答助手（土壤诊断 / 数据查询）", exp
             st.session_state["qa_messages"] = []
             st.rerun()
 
-# ---------- 地图 ----------
-st.subheader("样点分布与诊断结果")
-st.caption("鼠标悬浮在样点上：弹出航拍照片与关键指标；点击样点：下方左侧上下堆叠剖面折线图与区域柱状图，右侧并排显示采样点照片。")
+# ---------- 中间主区域：左侧地图 + 右侧（1指标卡，2航拍图） ----------
+col_map, col_right = st.columns([1.65, 1.0], gap="medium")
 
-if sub.empty:
-    st.warning("当前筛选条件下没有样点，请放宽侧边栏筛选范围。")
-    map_df = sub.copy()
-else:
-    map_df = (
-        sub.sort_values(["site_id", "depth_top_cm"])
-        .groupby("site_id", as_index=False)
-        .first()
-        .copy()
-    )
+with col_map:
+    with st.container(border=True):
+        st.subheader("🗺️ 样点分布与多期空间诊断")
+        st.caption("同一点位不同采样时间以环形微偏移显示；鼠标悬浮查看采样日期与航拍图，点击样点后可在右侧切换期次。")
 
-    color_scale = "RdYlGn" if color_by in ("ph", "health_score") else "RdYlGn_r"
-    vals = pd.to_numeric(map_df[color_by], errors="coerce").fillna(0)
-    vmin, vmax = float(vals.min()), float(vals.max())
-    if vmax > vmin:
-        norm_vals = ((vals - vmin) / (vmax - vmin)).clip(0, 1).tolist()
-    else:
-        norm_vals = [0.5] * len(vals)
-    hex_colors = [rgb_to_hex(c) for c in sample_colorscale(color_scale, norm_vals)]
+        if sub_map_source.empty:
+            st.warning("当前筛选条件下没有样点，请放宽左侧筛选范围。")
+            map_df = sub_map_source.copy()
+        else:
+            map_df = (
+                sub_map_source.sort_values(["site_id", "sampling_date", "depth_top_cm"])
+                .groupby(["site_id", "sampling_date"], as_index=False)
+                .first()
+                .copy()
+            )
 
-    center_lat = float(map_df["lat"].mean())
-    center_lon = float(map_df["lon"].mean())
-    span = max(
-        float(map_df["lat"].max() - map_df["lat"].min()),
-        float(map_df["lon"].max() - map_df["lon"].min()),
-    )
-    zoom = 11 if span < 0.2 else 9 if span < 0.8 else 8 if span < 2.0 else 7
+            map_df["plot_lat"] = map_df["lat"].astype(float)
+            map_df["plot_lon"] = map_df["lon"].astype(float)
+            map_df["period_idx"] = 1
+            map_df["period_total"] = 1
 
-    fmap = folium.Map(
-        location=[center_lat, center_lon],
-        zoom_start=zoom,
-        tiles="OpenStreetMap",
-        control_scale=True,
-    )
+            for sid, grp in map_df.groupby("site_id"):
+                if len(grp) <= 1:
+                    continue
+                dates_sorted = sorted(grp["sampling_date"].astype(str).unique().tolist())
+                n = len(dates_sorted)
+                base_lat = float(grp["lat"].iloc[0])
+                base_lon = float(grp["lon"].iloc[0])
+                radius_deg = 0.00075
+                cos_lat = max(0.2, math.cos(math.radians(base_lat)))
 
-    for idx, row in map_df.reset_index(drop=True).iterrows():
-        hover_html = build_hover_html(row)
-        folium.CircleMarker(
-            location=[float(row["lat"]), float(row["lon"])],
-            radius=7,
-            color="#333333",
-            weight=1.2,
-            fill=True,
-            fill_color=hex_colors[idx],
-            fill_opacity=0.92,
-            tooltip=folium.Tooltip(hover_html, sticky=True),
-        ).add_to(fmap)
+                for i, d in enumerate(dates_sorted):
+                    angle = 2 * math.pi * i / max(n, 1)
+                    d_lat = base_lat + radius_deg * math.sin(angle)
+                    d_lon = base_lon + (radius_deg * math.cos(angle) / cos_lat)
+                    cond = (map_df["site_id"] == sid) & (map_df["sampling_date"].astype(str) == d)
+                    map_df.loc[cond, "plot_lat"] = d_lat
+                    map_df.loc[cond, "plot_lon"] = d_lon
+                    map_df.loc[cond, "period_idx"] = i + 1
+                    map_df.loc[cond, "period_total"] = n
 
-    st.caption(f"当前上色字段：{color_by}（范围 {vmin:.2f} ~ {vmax:.2f}）")
+            color_scale = "RdYlGn" if color_by in ("ph", "health_score") else "RdYlGn_r"
+            vals = pd.to_numeric(map_df[color_by], errors="coerce").fillna(0)
+            vmin, vmax = float(vals.min()), float(vals.max())
+            if vmax > vmin:
+                norm_vals = ((vals - vmin) / (vmax - vmin)).clip(0, 1).tolist()
+            else:
+                norm_vals = [0.5] * len(vals)
+            hex_colors = [rgb_to_hex(c) for c in sample_colorscale(color_scale, norm_vals)]
 
-    map_data = st_folium(
-        fmap,
-        height=520,
-        use_container_width=True,
-        returned_objects=["last_clicked"],
-    )
+            center_lat = float(map_df["plot_lat"].mean())
+            center_lon = float(map_df["plot_lon"].mean())
+            span = max(
+                float(map_df["plot_lat"].max() - map_df["plot_lat"].min()),
+                float(map_df["plot_lon"].max() - map_df["plot_lon"].min()),
+            )
+            zoom = 11 if span < 0.2 else 9 if span < 0.8 else 8 if span < 2.0 else 7
 
-    if map_data and map_data.get("last_clicked"):
-        lc = map_data["last_clicked"]
-        dist2 = (map_df["lon"] - float(lc["lng"])) ** 2 + (map_df["lat"] - float(lc["lat"])) ** 2
-        nearest_idx = dist2.idxmin()
-        tol = max(span * 0.08, 0.03)
-        if float(dist2.loc[nearest_idx]) <= tol ** 2:
-            st.session_state["selected_site"] = str(map_df.loc[nearest_idx, "site_id"])
+            fmap = folium.Map(
+                location=[center_lat, center_lon],
+                zoom_start=zoom,
+                tiles="OpenStreetMap",
+                control_scale=True,
+            )
+
+            for idx, row in map_df.reset_index(drop=True).iterrows():
+                hover_html = build_hover_html(
+                    row,
+                    period_idx=int(row["period_idx"]),
+                    period_total=int(row["period_total"]),
+                )
+                period_total = int(row["period_total"])
+                marker_radius = 7 if period_total <= 1 else 6
+                border_color = "#0f172a" if period_total <= 1 else "#f59e0b"
+                border_weight = 1.2 if period_total <= 1 else 1.8
+
+                folium.CircleMarker(
+                    location=[float(row["plot_lat"]), float(row["plot_lon"])],
+                    radius=marker_radius,
+                    color=border_color,
+                    weight=border_weight,
+                    fill=True,
+                    fill_color=hex_colors[idx],
+                    fill_opacity=0.92,
+                    tooltip=folium.Tooltip(hover_html, sticky=True),
+                ).add_to(fmap)
+
+            map_data = st_folium(
+                fmap,
+                height=585,
+                use_container_width=True,
+                returned_objects=["last_clicked"],
+            )
+
+            if map_data and map_data.get("last_clicked"):
+                lc = map_data["last_clicked"]
+                dist2 = (
+                    (map_df["plot_lon"] - float(lc["lng"])) ** 2
+                    + (map_df["plot_lat"] - float(lc["lat"])) ** 2
+                )
+                nearest_idx = dist2.idxmin()
+                tol = max(span * 0.08, 0.04)
+                if float(dist2.loc[nearest_idx]) <= tol ** 2:
+                    hit = map_df.loc[nearest_idx]
+                    st.session_state["selected_site"] = str(hit["site_id"])
+                    st.session_state["selected_sampling_date"] = str(hit["sampling_date"])
+
+            multi_cnt = int((map_df.groupby("site_id").size() > 1).sum())
+            st.caption(
+                f"当前上色字段：{color_by}（范围 {vmin:.2f} ~ {vmax:.2f}）｜"
+                f"地图显示 {len(map_df)} 条“点位-采样时间”记录，其中 {multi_cnt} 个样点为多期采样（橙边表示多期点位）"
+            )
+
+    # 地图正下方：实时微气象卡片（对应之前红圈区域）
+    ref_lat = float(sub_map_source["lat"].mean()) if not sub_map_source.empty else 18.78
+    ref_lon = float(sub_map_source["lon"].mean()) if not sub_map_source.empty else 109.52
+    weather = fetch_site_weather(ref_lat, ref_lon)
+
+    with st.container(border=True):
+        st.subheader("🌦️ 采样区域实时微气象")
+        if weather and "current" in weather:
+            cur = weather["current"]
+            w_code = int(cur.get("weather_code", 0) or 0)
+            w_desc = WMO_CODE_MAP.get(w_code, "未知天气")
+            press_val = cur.get("surface_pressure") or cur.get("pressure_msl", 0.0)
+
+            st.caption(f"参考坐标：北纬 {ref_lat:.4f}°、东经 {ref_lon:.4f}° ｜ 当前天气：{w_desc}")
+
+            w1, w2, w3, w4, w5 = st.columns(5)
+            w1.metric("气温", f"{float(cur.get('temperature_2m', 0)):.1f} °C")
+            w2.metric("体感温度", f"{float(cur.get('apparent_temperature', 0)):.1f} °C")
+            w3.metric("相对湿度", f"{float(cur.get('relative_humidity_2m', 0)):.0f} %")
+            w4.metric("地面气压", f"{float(press_val):.1f} hPa")
+            w5.metric(
+                "风速 / 降水",
+                f"{float(cur.get('wind_speed_10m', 0)):.1f} km/h / {float(cur.get('precipitation', 0)):.1f} mm",
+            )
+
+            hourly = weather.get("hourly") or {}
+            h_times = hourly.get("time") or []
+            h_temp = hourly.get("temperature_2m") or []
+            h_rain = hourly.get("precipitation_probability") or []
+            if h_times and h_temp:
+                trend_df = pd.DataFrame({
+                    "时间": pd.to_datetime(h_times[:24]),
+                    "气温 (°C)": h_temp[:24],
+                    "降水概率 (%)": h_rain[:24] if len(h_rain) >= 24 else [0] * 24,
+                })
+                fig_w = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_w.add_trace(
+                    go.Scatter(
+                        x=trend_df["时间"],
+                        y=trend_df["气温 (°C)"],
+                        mode="lines+markers",
+                        name="气温 (°C)",
+                        marker={"size": 5},
+                        line={"color": "#38bdf8"},
+                    ),
+                    secondary_y=False,
+                )
+                fig_w.add_trace(
+                    go.Bar(
+                        x=trend_df["时间"],
+                        y=trend_df["降水概率 (%)"],
+                        name="降水概率 (%)",
+                        opacity=0.35,
+                        marker_color="#f59e0b",
+                    ),
+                    secondary_y=True,
+                )
+                fig_w.update_yaxes(title_text="气温 (°C)", secondary_y=False)
+                fig_w.update_yaxes(title_text="降水概率 (%)", secondary_y=True)
+                fig_w.update_layout(
+                    **{
+                        "height": 185,
+                        "margin": {"l": 10, "r": 10, "t": 15, "b": 10},
+                        "paper_bgcolor": "rgba(0,0,0,0)",
+                        "plot_bgcolor": "rgba(0,0,0,0)",
+                        "font": {"color": text_color},
+                        "legend": {"orientation": "h", "y": -0.25},
+                    }
+                )
+                st.plotly_chart(fig_w, width="stretch")
+        else:
+            st.info("当前网络无法连接天气接口，已跳过气象同步。")
 
 selected_site: Optional[str] = st.session_state.get("selected_site")
+selected_sampling_date: Optional[str] = st.session_state.get("selected_sampling_date")
 
-# ---------- 点击详情：左列上下堆叠折线图+柱状图，右列显示照片+上传 ----------
-if selected_site:
-    site_all = df[df["site_id"] == selected_site].sort_values("depth_top_cm")
-    site_sub = sub[sub["site_id"] == selected_site].sort_values("depth_top_cm")
+with col_right:
+    with st.container(border=True):
+        st.subheader("📊 样点分析与航拍影像")
 
-    if len(site_all) == 0:
-        st.warning("选中的样点不在全库中，请重新点击地图。")
-        st.session_state["selected_site"] = None
-    elif len(site_sub) == 0:
-        st.info("该样点当前不在筛选结果中，请放宽筛选条件或重新点击地图样点。")
-    else:
-        hit_row = site_sub.iloc[0]
-        site_region = str(hit_row["region"])
+        if selected_site:
+            site_all_df = df[df["site_id"].astype(str) == str(selected_site)].copy()
+        else:
+            site_all_df = pd.DataFrame()
 
-        st.markdown(
-            f"### 样点 {selected_site} 分析结果（{site_region} · {hit_row['landuse']} · "
-            f"当前命中层 {float(hit_row['depth_top_cm']):.0f}–{float(hit_row['depth_bottom_cm']):.0f} cm）"
-        )
-
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("pH（当前层）", f"{float(hit_row['ph']):.2f}（{hit_row['ph_method']}）")
-        c2.metric("交换性 Al", f"{float(hit_row['ex_al']):.2f} cmol/kg")
-        c3.metric("铝饱和度", f"{float(hit_row['al_sat']):.1f}%")
-        c4.metric("CEC", f"{float(hit_row['cec']):.2f} cmol/kg")
-        c5.metric("健康评分", f"{float(hit_row['health_score']):.1f}")
-
-        region_sub = sub[sub["region"] == site_region]
-        col_charts, col_photo = st.columns([1.25, 0.95])
-
-        with col_charts:
-            fig_line = make_subplots(specs=[[{"secondary_y": True}]])  # type: ignore[list-item]
-            fig_line.add_trace(
-                go.Scatter(
-                    x=site_all["depth_top_cm"],
-                    y=site_all["ph"],
-                    mode="lines+markers",
-                    name="pH",
-                    marker={"size": 7},
-                ),
-                secondary_y=False,
+        if selected_site and len(site_all_df) > 0:
+            site_dates = sorted(
+                [d for d in site_all_df["sampling_date"].dropna().astype(str).unique().tolist() if d.strip()]
             )
-            fig_line.add_trace(
-                go.Scatter(
-                    x=site_all["depth_top_cm"],
-                    y=site_all["al_sat"],
-                    mode="lines+markers",
-                    name="铝饱和度 (%)",
-                    marker={"size": 7},
-                ),
-                secondary_y=True,
-            )
-            fig_line.add_trace(
-                go.Scatter(
-                    x=[float(hit_row["depth_top_cm"])],
-                    y=[float(hit_row["ph"])],
-                    mode="markers",
-                    name="当前命中层(pH)",
-                    marker={"size": 12, "color": "red", "symbol": "diamond"},
-                ),
-                secondary_y=False,
-            )
-            fig_line.update_xaxes(title_text="深度 (cm)")
-            fig_line.update_yaxes(title_text="pH", secondary_y=False)
-            fig_line.update_yaxes(title_text="铝饱和度 (%)", secondary_y=True)
-            fig_line.update_layout(
-                **{
-                    "title": "该样点全剖面随深度变化（pH / 铝饱和度）",
-                    "height": 350,
-                    "margin": {"l": 10, "r": 10, "t": 50, "b": 10},
-                    "paper_bgcolor": "rgba(0,0,0,0)",
-                    "plot_bgcolor": "rgba(0,0,0,0)",
-                    "font": {"color": text_color},
-                }
-            )
-            st.plotly_chart(fig_line, width="stretch")
 
-            hist_col = (
-                color_by
-                if color_by in ("ph", "al_sat", "soc_g_kg", "health_score")
-                else "ph"
-            )
-            region_hist = region_sub if len(region_sub) >= 3 else sub
+            if not selected_sampling_date or selected_sampling_date not in site_dates:
+                selected_sampling_date = site_dates[-1] if site_dates else ""
+                st.session_state["selected_sampling_date"] = selected_sampling_date
 
-            fig_hist = px.histogram(
-                region_hist,
-                x=hist_col,
-                nbins=15,
-                title=f"{site_region if len(region_sub) >= 3 else '当前筛选'} 的 {hist_col} 分布",
-                opacity=0.75,
-            )
-            fig_hist.add_vline(
-                x=float(hit_row[hist_col]),
-                line_dash="dash",
-                line_color="red",
-                annotation_text=f"当前层 {float(hit_row[hist_col]):.2f}",
-                annotation_position="top",
-            )
-            fig_hist.update_layout(
-                **{
-                    "height": 330,
-                    "margin": {"l": 10, "r": 10, "t": 50, "b": 10},
-                    "paper_bgcolor": "rgba(0,0,0,0)",
-                    "plot_bgcolor": "rgba(0,0,0,0)",
-                    "font": {"color": text_color},
-                }
-            )
-            st.plotly_chart(fig_hist, width="stretch")
+            if len(site_dates) > 1:
+                date_idx = (
+                    site_dates.index(selected_sampling_date)
+                    if selected_sampling_date in site_dates
+                    else len(site_dates) - 1
+                )
+                picked_date = st.selectbox(
+                    f"该点位采样时间（共 {len(site_dates)} 期）",
+                    site_dates,
+                    index=date_idx,
+                    key=f"date_selector_{selected_site}",
+                )
+                if picked_date != st.session_state.get("selected_sampling_date"):
+                    st.session_state["selected_sampling_date"] = picked_date
+                    st.rerun()
+                selected_sampling_date = st.session_state["selected_sampling_date"]
+            else:
+                st.caption(f"该点位当前仅 1 期采样时间：{site_dates[0] if site_dates else '未知'}")
 
-        with col_photo:
-            st.markdown("#### 📷 采样点航拍照片")
-            photos = find_site_photos(selected_site, PHOTO_DIR)
-            pending_photos = find_site_photos(selected_site, STAGING_PHOTO_DIR)
+            site_period_all = site_all_df[
+                site_all_df["sampling_date"].astype(str) == str(selected_sampling_date)
+            ].sort_values("depth_top_cm")
+            if site_period_all.empty:
+                site_period_all = site_all_df.sort_values("depth_top_cm")
+
+            site_sub = sub[
+                (sub["site_id"].astype(str) == str(selected_site))
+                & (sub["sampling_date"].astype(str) == str(selected_sampling_date))
+            ].sort_values("depth_top_cm")
+
+            hit_df = site_sub if len(site_sub) > 0 else site_period_all
+            hit_row = hit_df.iloc[0]
+            site_region = str(hit_row["region"])
+
+            st.markdown(
+                f"**样点 {selected_site}**（📅 {html.escape(str(selected_sampling_date))} · {site_region} · {hit_row['landuse']} · "
+                f"命中层 {float(hit_row['depth_top_cm']):.0f}–{float(hit_row['depth_bottom_cm']):.0f} cm）"
+            )
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("pH", f"{float(hit_row['ph']):.2f}", help=f"方法：{hit_row['ph_method']}")
+            m2.metric("铝饱和度", f"{float(hit_row['al_sat']):.1f}%")
+            m3.metric("健康评分", f"{float(hit_row['health_score']):.1f}")
+
+            m4, m5, m6 = st.columns(3)
+            m4.metric("交换性 Al", f"{float(hit_row['ex_al']):.2f}")
+            m5.metric("CEC", f"{float(hit_row['cec']):.2f}")
+            m6.metric("有机碳", f"{float(hit_row['soc_g_kg']):.1f}")
+
+            st.markdown("#### 📷 采样点航拍图")
+            photos = find_site_photos(selected_site, PHOTO_DIR, sampling_date=selected_sampling_date)
+            pending_photos = find_site_photos(selected_site, STAGING_PHOTO_DIR, sampling_date=selected_sampling_date)
 
             if not photos and not pending_photos:
-                st.info(
-                    f"样点 {selected_site} 暂无已入库航拍照片。\n\n"
-                    "可以直接在下方上传，审核通过后显示。"
-                )
+                st.info("该点位/该采样时间暂无航拍图，可在下方直接上传补充（审核后入库）。")
             else:
                 all_show = [(p, "主库") for p in photos[:3]] + [(p, "待审核") for p in pending_photos[:2]]
                 st.caption(f"已入库 {len(photos)} 张，待审核 {len(pending_photos)} 张")
-                for p, tag in all_show:
-                    st.image(
-                        str(p),
-                        caption=f"[{tag}] {p.name}",
-                        width="stretch",
-                    )
-                if len(photos) + len(pending_photos) > len(all_show):
-                    st.caption("仅展示前几张，完整图片在审核/入库后可见。")
+                for p, tag in all_show[:2]:
+                    st.image(str(p), caption=f"[{tag}] {p.name}", width="stretch")
+                if len(all_show) > 2:
+                    st.caption(f"共 {len(all_show)} 张，已显示前 2 张。")
 
             with st.expander("📤 上传/补充该点位照片（暂存，待审核）", expanded=False):
-                quick_key = f"quick_photo_{selected_site}_{st.session_state['upload_nonce']}"
+                quick_key = f"quick_photo_{selected_site}_{selected_sampling_date}_{st.session_state['upload_nonce']}"
                 quick_files = st.file_uploader(
-                    "选择该点位照片（可多选）",
+                    f"选择 {selected_site}（{selected_sampling_date}）照片（可多选）",
                     type=["jpg", "jpeg", "png", "webp", "bmp"],
                     accept_multiple_files=True,
                     key=quick_key,
                 )
-                if st.button("提交照片到暂存区", key=f"quick_submit_{selected_site}"):
+                if st.button("提交照片到暂存区", key=f"quick_submit_{selected_site}_{selected_sampling_date}"):
                     if not quick_files:
                         st.warning("请先选择至少一张照片。")
                     else:
-                        saved_paths, saved_names = stage_uploaded_photos(selected_site, quick_files)
+                        saved_paths, saved_names = stage_uploaded_photos(
+                            selected_site,
+                            quick_files,
+                            sampling_date=selected_sampling_date,
+                        )
                         if saved_names:
-                            append_pending_photos(selected_site, saved_names)
+                            append_pending_photos(
+                                selected_site,
+                                saved_names,
+                                current_username,
+                                sampling_date=selected_sampling_date,
+                            )
                             st.session_state["upload_nonce"] += 1
                             st.session_state["flash_msg"] = (
-                                f"已为样点 {selected_site} 暂存 {len(saved_names)} 张照片。"
-                                "请在页面底部“暂存区审核与入库”中解锁审核。"
+                                f"已为样点 {selected_site}（{selected_sampling_date}）暂存 {len(saved_names)} 张照片（提交人：{current_username}）。"
                             )
                             st.rerun()
 
-        st.markdown("#### 区域均值对比（当前筛选范围内）")
+        elif selected_site:
+            st.info("该样点不在当前筛选结果中，请放宽筛选或重新点击地图样点。")
+        else:
+            st.info("💡 点击左侧地图中的样点，这里显示指标卡、采样时间切换与航拍图；下方显示多期变化、剖面折线图和区域柱状图。")
+
+# ---------- 3：下方宽区域放折线图 + 柱状图 ----------
+with st.container(border=True):
+    st.subheader("📈 同一点位多期变化 / 深度剖面折线图 / 区域分布柱状图")
+
+    if selected_site and len(site_all_df) > 0:
+        site_dates = sorted(
+            [d for d in site_all_df["sampling_date"].dropna().astype(str).unique().tolist() if d.strip()]
+        )
+        site_period_df = site_all_df[
+            site_all_df["sampling_date"].astype(str) == str(selected_sampling_date)
+        ].sort_values("depth_top_cm")
+        if site_period_df.empty:
+            site_period_df = site_all_df.sort_values("depth_top_cm")
+
+        hit_row = site_period_df.iloc[0]
+        site_region = str(hit_row["region"])
+        region_sub = sub[sub["region"] == site_region]
+
+        if len(site_dates) > 1:
+            time_surface = (
+                site_all_df.sort_values(["sampling_date", "depth_top_cm"])
+                .groupby("sampling_date", as_index=False)
+                .first()
+                .sort_values("sampling_date")
+                .copy()
+            )
+            chart_a, chart_b = st.columns(2, gap="medium")
+
+            with chart_a:
+                fig_time = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_time.add_trace(
+                    go.Scatter(
+                        x=time_surface["sampling_date"],
+                        y=time_surface["ph"],
+                        mode="lines+markers+text",
+                        text=[f"{v:.2f}" for v in time_surface["ph"]],
+                        textposition="top center",
+                        name="表层 pH",
+                        marker={"size": 8},
+                    ),
+                    secondary_y=False,
+                )
+                fig_time.add_trace(
+                    go.Scatter(
+                        x=time_surface["sampling_date"],
+                        y=time_surface["al_sat"],
+                        mode="lines+markers",
+                        name="铝饱和度 (%)",
+                        marker={"size": 8},
+                        line={"dash": "dash"},
+                    ),
+                    secondary_y=True,
+                )
+                fig_time.add_trace(
+                    go.Scatter(
+                        x=time_surface["sampling_date"],
+                        y=time_surface["health_score"],
+                        mode="lines+markers",
+                        name="健康评分",
+                        marker={"size": 6},
+                        visible="legendonly",
+                    ),
+                    secondary_y=True,
+                )
+                cur_rows = time_surface[time_surface["sampling_date"].astype(str) == str(selected_sampling_date)]
+                if len(cur_rows) > 0:
+                    fig_time.add_trace(
+                        go.Scatter(
+                            x=[str(selected_sampling_date)],
+                            y=[float(cur_rows.iloc[0]["ph"])],
+                            mode="markers",
+                            name="当前选中时间",
+                            marker={"size": 13, "color": "#ef4444", "symbol": "diamond"},
+                        ),
+                        secondary_y=False,
+                    )
+                fig_time.update_xaxes(title_text="采样时间")
+                fig_time.update_yaxes(title_text="pH", secondary_y=False)
+                fig_time.update_yaxes(title_text="铝饱和度(%) / 健康评分", secondary_y=True)
+                fig_time.update_layout(
+                    **{
+                        "title": f"样点 {selected_site} 多期采样时间变化",
+                        "height": 360,
+                        "margin": {"l": 15, "r": 15, "t": 48, "b": 15},
+                        "paper_bgcolor": "rgba(0,0,0,0)",
+                        "plot_bgcolor": "rgba(0,0,0,0)",
+                        "font": {"color": text_color},
+                        "legend": {"orientation": "h", "y": -0.2},
+                    }
+                )
+                st.plotly_chart(fig_time, width="stretch")
+
+            with chart_b:
+                fig_line = make_subplots(specs=[[{"secondary_y": True}]])
+                for d_val, grp in site_all_df.groupby("sampling_date"):
+                    grp_sorted = grp.sort_values("depth_top_cm")
+                    fig_line.add_trace(
+                        go.Scatter(
+                            x=grp_sorted["depth_top_cm"],
+                            y=grp_sorted["ph"],
+                            mode="lines+markers",
+                            name=f"pH {d_val}",
+                            marker={"size": 6},
+                        ),
+                        secondary_y=False,
+                    )
+                    fig_line.add_trace(
+                        go.Scatter(
+                            x=grp_sorted["depth_top_cm"],
+                            y=grp_sorted["al_sat"],
+                            mode="lines+markers",
+                            name=f"铝饱和度 {d_val}",
+                            line={"dash": "dot"},
+                            marker={"size": 5},
+                            visible="legendonly",
+                        ),
+                        secondary_y=True,
+                    )
+                fig_line.update_xaxes(title_text="深度 (cm)")
+                fig_line.update_yaxes(title_text="pH", secondary_y=False)
+                fig_line.update_yaxes(title_text="铝饱和度 (%)", secondary_y=True)
+                fig_line.update_layout(
+                    **{
+                        "title": f"样点 {selected_site} 多期深度剖面",
+                        "height": 360,
+                        "margin": {"l": 15, "r": 15, "t": 48, "b": 15},
+                        "paper_bgcolor": "rgba(0,0,0,0)",
+                        "plot_bgcolor": "rgba(0,0,0,0)",
+                        "font": {"color": text_color},
+                        "legend": {"orientation": "h", "y": -0.22},
+                    }
+                )
+                st.plotly_chart(fig_line, width="stretch")
+
+            with st.container(border=True):
+                hist_col = (
+                    color_by
+                    if color_by in ("ph", "al_sat", "soc_g_kg", "health_score")
+                    else "ph"
+                )
+                region_hist = region_sub if len(region_sub) >= 3 else sub
+                fig_hist = px.histogram(
+                    region_hist,
+                    x=hist_col,
+                    nbins=16,
+                    title=f"{site_region} 的 {hist_col} 分布柱状图",
+                    opacity=0.78,
+                )
+                fig_hist.add_vline(
+                    x=float(hit_row[hist_col]),
+                    line_dash="dash",
+                    line_color="#ef4444",
+                    annotation_text=f"当前 {float(hit_row[hist_col]):.2f}",
+                    annotation_position="top",
+                )
+                fig_hist.update_layout(
+                    **{
+                        "height": 330,
+                        "margin": {"l": 15, "r": 15, "t": 48, "b": 15},
+                        "paper_bgcolor": "rgba(0,0,0,0)",
+                        "plot_bgcolor": "rgba(0,0,0,0)",
+                        "font": {"color": text_color},
+                    }
+                )
+                st.plotly_chart(fig_hist, width="stretch")
+
+        else:
+            chart_left, chart_right = st.columns(2, gap="medium")
+            with chart_left:
+                fig_line = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_line.add_trace(
+                    go.Scatter(
+                        x=site_period_df["depth_top_cm"],
+                        y=site_period_df["ph"],
+                        mode="lines+markers",
+                        name="pH",
+                        marker={"size": 7},
+                    ),
+                    secondary_y=False,
+                )
+                fig_line.add_trace(
+                    go.Scatter(
+                        x=site_period_df["depth_top_cm"],
+                        y=site_period_df["al_sat"],
+                        mode="lines+markers",
+                        name="铝饱和度 (%)",
+                        marker={"size": 7},
+                    ),
+                    secondary_y=True,
+                )
+                fig_line.add_trace(
+                    go.Scatter(
+                        x=[float(hit_row["depth_top_cm"])],
+                        y=[float(hit_row["ph"])],
+                        mode="markers",
+                        name="当前命中层",
+                        marker={"size": 12, "color": "#ef4444", "symbol": "diamond"},
+                    ),
+                    secondary_y=False,
+                )
+                fig_line.update_xaxes(title_text="深度 (cm)")
+                fig_line.update_yaxes(title_text="pH", secondary_y=False)
+                fig_line.update_yaxes(title_text="铝饱和度 (%)", secondary_y=True)
+                fig_line.update_layout(
+                    **{
+                        "title": f"样点 {selected_site} 剖面折线图（{selected_sampling_date}）",
+                        "height": 360,
+                        "margin": {"l": 15, "r": 15, "t": 48, "b": 15},
+                        "paper_bgcolor": "rgba(0,0,0,0)",
+                        "plot_bgcolor": "rgba(0,0,0,0)",
+                        "font": {"color": text_color},
+                        "legend": {"orientation": "h", "y": -0.18},
+                    }
+                )
+                st.plotly_chart(fig_line, width="stretch")
+
+            with chart_right:
+                hist_col = (
+                    color_by
+                    if color_by in ("ph", "al_sat", "soc_g_kg", "health_score")
+                    else "ph"
+                )
+                region_hist = region_sub if len(region_sub) >= 3 else sub
+                fig_hist = px.histogram(
+                    region_hist,
+                    x=hist_col,
+                    nbins=16,
+                    title=f"{site_region} 的 {hist_col} 分布柱状图",
+                    opacity=0.78,
+                )
+                fig_hist.add_vline(
+                    x=float(hit_row[hist_col]),
+                    line_dash="dash",
+                    line_color="#ef4444",
+                    annotation_text=f"当前层 {float(hit_row[hist_col]):.2f}",
+                    annotation_position="top",
+                )
+                fig_hist.update_layout(
+                    **{
+                        "height": 360,
+                        "margin": {"l": 15, "r": 15, "t": 48, "b": 15},
+                        "paper_bgcolor": "rgba(0,0,0,0)",
+                        "plot_bgcolor": "rgba(0,0,0,0)",
+                        "font": {"color": text_color},
+                    }
+                )
+                st.plotly_chart(fig_hist, width="stretch")
+
+    else:
+        if not sub.empty:
+            st.caption("未选中具体样点时，下方先展示当前筛选区域的均值对比柱状图；点击地图样点后切换为该点的多期时间变化、深度剖面与区域柱状图。")
+            default_region_agg = (
+                sub.groupby("region", as_index=False)
+                .agg(ph_mean=("ph", "mean"), al_sat_mean=("al_sat", "mean"), health_mean=("health_score", "mean"))
+                .round(2)
+            )
+            fig_bar = px.bar(
+                default_region_agg,
+                x="region",
+                y="ph_mean",
+                color="al_sat_mean",
+                color_continuous_scale="RdYlGn_r",
+                title="区域均值对比（平均 pH 与平均铝饱和度）",
+                labels={"ph_mean": "平均 pH", "al_sat_mean": "平均铝饱和度(%)"},
+            )
+            fig_bar.update_layout(
+                **{
+                    "height": 350,
+                    "margin": {"l": 15, "r": 15, "t": 48, "b": 15},
+                    "paper_bgcolor": "rgba(0,0,0,0)",
+                    "plot_bgcolor": "rgba(0,0,0,0)",
+                    "font": {"color": text_color},
+                }
+            )
+            st.plotly_chart(fig_bar, width="stretch")
+        else:
+            st.info("当前筛选结果为空，暂无可绘制的图表。")
+
+# ---------- 区域均值对比 + 原始数据表 ----------
+with st.container(border=True):
+    st.subheader("📋 区域均值对比与原始数据表（当前筛选）")
+    if not sub.empty:
         region_summary = (
             sub.groupby("region", as_index=False)
             .agg(
@@ -1313,191 +3805,206 @@ if selected_site:
             .sort_values("ph_mean")
             .round(2)
         )
+        st.markdown("**区域均值对比**")
         st.dataframe(region_summary, width="stretch", hide_index=True)
-else:
-    if not sub.empty:
-        st.info("💡 鼠标悬浮样点可看航拍照片；点击样点后，下方左侧上下显示剖面折线图与区域柱状图，右侧显示采样点航拍照片及上传入口。")
 
-# ---------- 表格 + 下载 ----------
-st.subheader("原始数据表（当前筛选）")
-show_cols = [c for c in sub.columns if c != "_row_key"]
-st.dataframe(sub[show_cols], width="stretch", height=300)
+    show_cols = [c for c in sub.columns if c != "_row_key"]
+    st.dataframe(sub[show_cols], width="stretch", height=260)
+    st.download_button(
+        "下载当前筛选结果 CSV",
+        sub[show_cols].to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"soil_subset_{date.today().isoformat()}.csv",
+        mime="text/csv",
+    )
 
-st.download_button(
-    "下载当前筛选结果 CSV",
-    sub[show_cols].to_csv(index=False).encode("utf-8-sig"),
-    file_name=f"soil_subset_{date.today().isoformat()}.csv",
-    mime="text/csv",
-)
-
-# ---------- 底部录入（含照片上传） ----------
+# ---------- 底部两栏：录入新数据 | 暂存区审核与入库 ----------
 st.divider()
-with st.expander("📥 录入新数据与航拍照片（写入暂存区，待审核）", expanded=False):
-    photo_uploader_key = f"photo_uploader_{st.session_state['upload_nonce']}"
+col_entry, col_audit = st.columns([1.2, 1.0], gap="medium")
 
-    with st.form("entry_form"):
-        c1, c2, c3 = st.columns(3)
+with col_entry:
+    with st.container(border=True):
+        st.subheader("📥 录入新数据与航拍照片（暂存区待审核）")
+        photo_uploader_key = f"photo_uploader_{st.session_state['upload_nonce']}"
 
-        site_id_input = c1.text_input("样点编号", "S9999")
-        region_input = c2.selectbox("区域", sorted(df["region"].unique()))
-        landuse_input = c3.selectbox("土地利用", sorted(df["landuse"].unique()))
+        with st.form("entry_form"):
+            c1, c2, c3 = st.columns(3)
 
-        lon_input = c1.number_input("经度", 100.0, 115.0, 109.5, format="%.6f")
-        lat_input = c2.number_input("纬度", 15.0, 25.0, 19.0, format="%.6f")
-        depth_top = c3.number_input("上深度 cm", 0, 100, 0)
-        depth_bottom = c1.number_input("下深度 cm", 1, 120, 10)
+            site_id_input = c1.text_input("样点编号", "S9999")
+            region_input = c2.selectbox("区域", sorted(df["region"].unique()))
+            landuse_input = c3.selectbox("土地利用", sorted(df["landuse"].unique()))
 
-        ph_input = c2.number_input("pH", 3.8, 7.2, 5.2, 0.1)
-        ph_method_input = c3.selectbox("pH 方法", ["H2O", "KCl", "CaCl2"])
-        ex_al_input = c1.number_input("交换性 Al (cmol/kg)", 0.0, 20.0, 1.0, 0.1)
-        cec_input = c2.number_input("CEC (cmol/kg)", 0.0, 50.0, 10.0, 0.5)
-        cec_method_input = c3.selectbox("CEC 方法", ["NH4OAc", "BaCl2"])
-        soc_input = c1.number_input("有机碳 (g/kg)", 0.0, 200.0, 15.0, 0.5)
+            sampling_date_input = c1.date_input("采样日期 / 时间", value=date.today())
+            lon_input = c1.number_input("经度", 100.0, 115.0, 109.5, format="%.6f")
+            lat_input = c2.number_input("纬度", 15.0, 25.0, 19.0, format="%.6f")
+            depth_top = c3.number_input("上深度 cm", 0, 100, 0)
+            depth_bottom = c1.number_input("下深度 cm", 1, 120, 10)
 
-        uploaded_photos = st.file_uploader(
-            "上传该采样点的航拍/现场照片（可多选，支持 jpg/png/webp/bmp）",
-            type=["jpg", "jpeg", "png", "webp", "bmp"],
-            accept_multiple_files=True,
-            key=photo_uploader_key,
-        )
+            ph_input = c2.number_input("pH", 3.8, 7.2, 5.2, 0.1)
+            ph_method_input = c3.selectbox("pH 方法", ["H2O", "KCl", "CaCl2"])
+            ex_al_input = c1.number_input("交换性 Al (cmol/kg)", 0.0, 20.0, 1.0, 0.1)
+            cec_input = c2.number_input("CEC (cmol/kg)", 0.0, 50.0, 10.0, 0.5)
+            cec_method_input = c3.selectbox("CEC 方法", ["NH4OAc", "BaCl2"])
+            soc_input = c1.number_input("有机碳 (g/kg)", 0.0, 200.0, 15.0, 0.5)
 
-        submitted = st.form_submit_button("提交到暂存区")
-
-    if submitted:
-        saved_paths: list[Path] = []
-        try:
-            rec = SoilLayer(
-                site_id=site_id_input,
-                region=region_input,
-                lon=lon_input,
-                lat=lat_input,
-                depth_top_cm=depth_top,
-                depth_bottom_cm=depth_bottom,
-                ph=ph_input,
-                ph_method=ph_method_input,
-                ex_al=ex_al_input,
-                cec=cec_input,
-                cec_method=cec_method_input,
-                soc_g_kg=soc_input,
+            uploaded_photos = st.file_uploader(
+                "上传该采样点的航拍/现场照片（可多选，支持 jpg/png/webp/bmp）",
+                type=["jpg", "jpeg", "png", "webp", "bmp"],
+                accept_multiple_files=True,
+                key=photo_uploader_key,
             )
 
-            saved_paths, saved_photo_names = stage_uploaded_photos(site_id_input, uploaded_photos or [])
+            submitted = st.form_submit_button("提交到暂存区")
 
-            row: dict[str, Any] = rec.model_dump()
-            row.update(
-                {
-                    "landuse": landuse_input,
-                    "al_sat": round(float(ex_al_input) / float(cec_input) * 100, 1)
-                    if cec_input and cec_input > 0
-                    else None,
-                    "health_score": None,
-                    "sampling_date": date.today().isoformat(),
-                    "source": "网页录入",
-                    "layer_no": 1,
-                    "profile_id": site_id_input,
-                    "status": "待审核",
-                    "photo_files": ";".join(saved_photo_names),
-                }
-            )
-            new_df = pd.DataFrame([row])
-
-            if STAGING_PATH.exists() and STAGING_PATH.stat().st_size > 0:
-                old = pd.read_csv(STAGING_PATH)
-                pd.concat([old, new_df], ignore_index=True).to_csv(
-                    STAGING_PATH, index=False, encoding="utf-8-sig"
+        if submitted:
+            saved_paths: list[Path] = []
+            try:
+                sampling_date_str = (
+                    sampling_date_input.isoformat()
+                    if isinstance(sampling_date_input, date)
+                    else str(sampling_date_input)
                 )
-            else:
-                new_df.to_csv(STAGING_PATH, index=False, encoding="utf-8-sig")
 
-            st.session_state["upload_nonce"] += 1
-            st.session_state["flash_msg"] = (
-                f"已写入暂存区：{site_id_input}，同时保存 {len(saved_photo_names)} 张照片。"
-                "审核通过后照片会自动进入主库，并显示在图表旁边和地图悬浮窗。"
-            )
-            st.rerun()
+                rec = SoilLayer(
+                    site_id=site_id_input,
+                    region=region_input,
+                    lon=lon_input,
+                    lat=lat_input,
+                    depth_top_cm=depth_top,
+                    depth_bottom_cm=depth_bottom,
+                    ph=ph_input,
+                    ph_method=ph_method_input,
+                    ex_al=ex_al_input,
+                    cec=cec_input,
+                    cec_method=cec_method_input,
+                    soc_g_kg=soc_input,
+                )
 
-        except ValidationError as e:
-            st.error(f"校验失败：{e.errors()}")
-        except Exception as e:
-            for p in saved_paths:
-                try:
-                    p.unlink()
-                except Exception:
-                    pass
-            st.error(f"写入失败：{e}")
+                saved_paths, saved_photo_names = stage_uploaded_photos(
+                    site_id_input,
+                    uploaded_photos or [],
+                    sampling_date=sampling_date_str,
+                )
 
-# ---------- 暂存区审核与入库（需密码） ----------
-with st.expander("🗂️ 暂存区审核与入库（需审核密码）", expanded=False):
-    if STAGING_PATH.exists() and STAGING_PATH.stat().st_size > 0:
-        try:
-            staging_df = pd.read_csv(STAGING_PATH)
-        except Exception:
-            staging_df = pd.DataFrame()
-    else:
-        staging_df = pd.DataFrame()
+                row: dict[str, Any] = rec.model_dump()
+                row.update(
+                    {
+                        "landuse": landuse_input,
+                        "sampling_date": sampling_date_str,
+                        "al_sat": round(float(ex_al_input) / float(cec_input) * 100, 1)
+                        if cec_input and cec_input > 0
+                        else None,
+                        "health_score": None,
+                        "source": "网页录入",
+                        "layer_no": 1,
+                        "profile_id": site_id_input,
+                        "submitted_by": current_username,
+                        "status": "待审核",
+                        "photo_files": ";".join(saved_photo_names),
+                    }
+                )
+                new_df = pd.DataFrame([row])
 
-    pending_photo_df = load_pending_photos()
-
-    staged_photos = sorted(
-        [p for p in STAGING_PHOTO_DIR.iterdir() if p.is_file() and p.suffix.lower() in ALLOWED_PHOTO_EXT]
-    ) if STAGING_PHOTO_DIR.exists() else []
-
-    if staging_df.empty and pending_photo_df.empty and not staged_photos:
-        st.info("当前暂存区没有待审核数据或照片。可通过底部录入，或点击地图样点后上传补充照片。")
-    else:
-        if not staging_df.empty:
-            st.warning(f"暂存区有 {len(staging_df)} 条待审核数据记录。")
-            st.dataframe(staging_df, width="stretch", height=220)
-
-        if not pending_photo_df.empty:
-            st.warning(f"暂存区有 {len(pending_photo_df)} 条待审核照片补充记录。")
-            st.dataframe(pending_photo_df, width="stretch", height=160)
-
-        if staged_photos:
-            st.markdown("#### 🖼️ 待审核照片预览")
-            preview_cols = st.columns(min(4, len(staged_photos)))
-            for i, p in enumerate(staged_photos[:8]):
-                with preview_cols[i % len(preview_cols)]:
-                    st.image(str(p), caption=p.name, width="stretch")
-            if len(staged_photos) > 8:
-                st.caption(f"仅预览前 8 张，共 {len(staged_photos)} 张。")
-
-        if not st.session_state.get("is_admin"):
-            st.markdown("#### 🔒 审核员解锁")
-            pwd_input = st.text_input(
-                "请输入审核密码",
-                type="password",
-                key="admin_pwd_input",
-                placeholder="输入后点击解锁",
-            )
-            if st.button("解锁审核权限", type="primary"):
-                expected = get_admin_password()
-                if hmac.compare_digest(str(pwd_input), str(expected)):
-                    st.session_state["is_admin"] = True
-                    st.success("密码正确，已解锁审核权限。")
-                    st.rerun()
-                else:
-                    st.error("密码错误，无权审核入库。")
-        else:
-            st.success("✅ 审核权限已解锁。请确认暂存区数据与照片无误后执行操作。")
-            col_a, col_b = st.columns(2)
-            with col_a:
-                if st.button("✅ 审核通过并写入主库", type="primary"):
-                    n, p_cnt = approve_staging_to_master(reviewer="管理员(密码验证)")
-                    load_data.clear()
-                    st.session_state["flash_msg"] = (
-                        f"审核完成：写入/更新 {n} 条数据，迁移 {p_cnt} 张照片到主库，页面已刷新。"
-                    )
-                    st.rerun()
-
-            with col_b:
-                if st.button("🗑️ 驳回并清空暂存区"):
-                    staging_df.iloc[0:0].to_csv(
+                if STAGING_PATH.exists() and STAGING_PATH.stat().st_size > 0:
+                    old = pd.read_csv(STAGING_PATH)
+                    pd.concat([old, new_df], ignore_index=True).to_csv(
                         STAGING_PATH, index=False, encoding="utf-8-sig"
                     )
-                    pending_photo_df.iloc[0:0].to_csv(
-                        PENDING_PHOTO_PATH, index=False, encoding="utf-8-sig"
-                    )
-                    cleared = clear_staging_photos()
-                    st.session_state["flash_msg"] = f"暂存区已驳回清空，并删除 {cleared} 张暂存照片。"
-                    st.rerun()
+                else:
+                    new_df.to_csv(STAGING_PATH, index=False, encoding="utf-8-sig")
+
+                st.session_state["upload_nonce"] += 1
+                st.session_state["flash_msg"] = (
+                    f"已写入暂存区：{site_id_input}（采样时间 {sampling_date_str}，提交人：{current_username}），"
+                    f"同时保存 {len(saved_photo_names)} 张照片。审核通过后自动进入主库。"
+                )
+                st.rerun()
+
+            except ValidationError as e:
+                st.error(f"校验失败：{e.errors()}")
+            except Exception as e:
+                for p in saved_paths:
+                    try:
+                        p.unlink()
+                    except Exception:
+                        pass
+                st.error(f"写入失败：{e}")
+
+with col_audit:
+    with st.container(border=True):
+        st.subheader("🗂️ 暂存区审核与入库（审核密码 / 审核员）")
+
+        if STAGING_PATH.exists() and STAGING_PATH.stat().st_size > 0:
+            try:
+                staging_df = pd.read_csv(STAGING_PATH)
+            except Exception:
+                staging_df = pd.DataFrame()
+        else:
+            staging_df = pd.DataFrame()
+
+        pending_photo_df = load_pending_photos()
+        staged_photos = sorted(
+            [p for p in STAGING_PHOTO_DIR.iterdir() if p.is_file() and p.suffix.lower() in ALLOWED_PHOTO_EXT]
+        ) if STAGING_PHOTO_DIR.exists() else []
+
+        if staging_df.empty and pending_photo_df.empty and not staged_photos:
+            st.info("当前暂存区没有待审核数据或照片。")
+        else:
+            if not staging_df.empty:
+                st.warning(f"暂存区有 {len(staging_df)} 条待审核数据记录。")
+                st.dataframe(staging_df, width="stretch", height=170)
+
+            if not pending_photo_df.empty:
+                st.warning(f"暂存区有 {len(pending_photo_df)} 条待审核照片补充记录。")
+                st.dataframe(pending_photo_df, width="stretch", height=130)
+
+            if staged_photos:
+                st.markdown("#### 🖼️ 待审核照片预览")
+                preview_cols = st.columns(min(4, len(staged_photos)))
+                for i, p in enumerate(staged_photos[:8]):
+                    with preview_cols[i % len(preview_cols)]:
+                        st.image(str(p), caption=p.name, width="stretch")
+
+            if not st.session_state.get("is_admin"):
+                st.markdown("#### 🔒 审核权限解锁")
+                if is_privileged_role:
+                    st.caption(f"当前用户 {current_username} 角色为 {current_role}，可直接解锁审核。")
+                    if st.button("以当前角色解锁审核权限", type="primary"):
+                        st.session_state["is_admin"] = True
+                        st.rerun()
+                pwd_input = st.text_input(
+                    "或输入审核密码（管理员邀请码）",
+                    type="password",
+                    key="admin_pwd_input",
+                    placeholder="输入后点击解锁",
+                )
+                if st.button("输入密码解锁审核权限"):
+                    expected = get_admin_password()
+                    if hmac.compare_digest(str(pwd_input), str(expected)):
+                        st.session_state["is_admin"] = True
+                        st.success("密码正确，已解锁审核权限。")
+                        st.rerun()
+                    else:
+                        st.error("密码错误，无权审核入库。")
+            else:
+                st.success(f"✅ 审核权限已解锁（审核人：{current_username}，角色：{current_role}）")
+                col_a, col_b = st.columns(2)
+                with col_a:
+                    if st.button("✅ 审核通过并写入主库", type="primary"):
+                        n, p_cnt = approve_staging_to_master(reviewer=current_username)
+                        load_data.clear()
+                        st.session_state["flash_msg"] = (
+                            f"审核完成：写入/更新 {n} 条数据，迁移 {p_cnt} 张照片到主库，页面已刷新。"
+                        )
+                        st.rerun()
+
+                with col_b:
+                    if st.button("🗑️ 驳回并清空暂存区"):
+                        staging_df.iloc[0:0].to_csv(
+                            STAGING_PATH, index=False, encoding="utf-8-sig"
+                        )
+                        pending_photo_df.iloc[0:0].to_csv(
+                            PENDING_PHOTO_PATH, index=False, encoding="utf-8-sig"
+                        )
+                        cleared = clear_staging_photos()
+                        st.session_state["flash_msg"] = f"暂存区已驳回清空，并删除 {cleared} 张暂存照片。"
+                        st.rerun()

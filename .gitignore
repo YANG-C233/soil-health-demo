@@ -1,0 +1,30 @@
+# 密钥与本地配置（绝对不要上传）
+.streamlit/secrets.toml
+.env
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 虚拟环境
+.venv/
+venv/
+
+# 临时暂存区（运行时生成，不纳入版本）
+data/staging/
+
+# 审计日志与缓存文件
+data/audit_log.csv
+*.log
+.DS_Store
+Thumbs.db
+
+# VS Code 本地设置（可选保留）
+.vscode/
+
+# 备份/测试文件
+a.py
+aa.py
+*.bak
+data/users.csv
