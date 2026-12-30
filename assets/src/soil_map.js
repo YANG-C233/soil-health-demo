@@ -15,6 +15,8 @@ const TERRAIN_OFFSET = 0.02;
 const TERRAIN_RELIEF = 0.86;
 const ELEVATION_POWER = 1.0;
 const REGION_HOVER_LIFT = 0.15;
+const PHOTO_BOARD_SCALE = 2;
+const PHOTO_BOARD_BRIGHTNESS = 0xc7c7c7;
 
 function normalizeRegion(name) {
   return String(name == null ? '' : name).replace(
@@ -213,7 +215,7 @@ export function createSoilMap(opts) {
   controls.enableDamping = true;
   controls.dampingFactor = 0.06;
   controls.enablePan = false;
-  controls.enableZoom = true;
+  controls.enableZoom = opts.enableZoom !== false;
   controls.minDistance = 7.5;
   controls.maxDistance = 22;
   controls.minPolarAngle = 0.42;
@@ -224,6 +226,9 @@ export function createSoilMap(opts) {
   let hoverPaused = false;
   controls.autoRotateSpeed = rotateSpeed;
   controls.update();
+
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
 
   const envTex = createEnvironmentTexture();
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -973,6 +978,7 @@ export function createSoilMap(opts) {
       new THREE.LineBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.65 })
     );
     group.add(stem);
+    group.scale.setScalar(PHOTO_BOARD_SCALE);
     group.visible = false;
     worldGroup.add(group);
     photoBoard = group;
@@ -1012,7 +1018,8 @@ export function createSoilMap(opts) {
     const url = list[0];
     const siteChanged = photoBoardSite !== selectedSite;
     const urlChanged = photoBoardUrl !== url;
-    photoBoardBaseY = terrainHeightAt(selected.lon, selected.lat) + 0.66;
+    photoBoardBaseY =
+      terrainHeightAt(selected.lon, selected.lat) + 0.66 * PHOTO_BOARD_SCALE;
     photoBoardRegion = normalizeRegion(selected.region);
     photoBoard.position.set(
       projection.x(selected.lon),
@@ -1045,7 +1052,7 @@ export function createSoilMap(opts) {
           tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
           photoBoardTexture = tex;
           photoBoardPhotoMaterial.map = tex;
-          photoBoardPhotoMaterial.color.set(0xffffff);
+      photoBoardPhotoMaterial.color.set(PHOTO_BOARD_BRIGHTNESS);
           photoBoardPhotoMaterial.needsUpdate = true;
         },
         undefined,
@@ -1173,7 +1180,7 @@ export function createSoilMap(opts) {
             : 0;
         const labelY =
           photoBoard && photoBoard.visible
-            ? photoBoardBaseY + regionLift + 0.53
+            ? photoBoardBaseY + regionLift + 0.53 * PHOTO_BOARD_SCALE
             : terrainHeightAt(selected.lon, selected.lat) + 0.48 + regionLift;
         v.set(x, labelY, z).project(camera);
         selectedLabel.style.left = ((v.x * 0.5 + 0.5) * w).toFixed(1) + 'px';
@@ -1340,8 +1347,8 @@ export function createSoilMap(opts) {
     const x = projection.x(selected.lon);
     const z = -projection.y(selected.lat);
     const y = terrainHeightAt(selected.lon, selected.lat);
-    const boardLift = photoBoard && photoBoard.visible ? 0.55 : 0.2;
-    const target = new THREE.Vector3(x, y + boardLift, z);
+    const targetY = photoBoard && photoBoard.visible ? photoBoardBaseY : y + 0.2;
+    const target = new THREE.Vector3(x, targetY, z);
     startCameraFly(target.clone().add(cameraDirection().multiplyScalar(8.6)), target, 1150);
     return true;
   }
@@ -1397,6 +1404,29 @@ export function createSoilMap(opts) {
     startCameraFly(DEFAULT_CAMERA_POS.clone(), DEFAULT_CAMERA_TARGET.clone(), duration || 1200);
   }
 
+  function setZoom(zoom) {
+    const value = Number(zoom);
+    camera.zoom = Number.isFinite(value) ? Math.max(0.2, Math.min(2, value)) : 1;
+    camera.updateProjectionMatrix();
+  }
+
+  function applyViewOffset() {
+    const w = container.clientWidth;
+    const h = container.clientHeight;
+    if (!w || !h) return;
+    if (viewOffsetX || viewOffsetY) {
+      camera.setViewOffset(w, h, viewOffsetX * w, viewOffsetY * h, w, h);
+    } else {
+      camera.clearViewOffset();
+    }
+  }
+
+  function setPan(x, y) {
+    viewOffsetX = Number(x) || 0;
+    viewOffsetY = Number(y) || 0;
+    applyViewOffset();
+  }
+
   function resize() {
     const w = container.clientWidth;
     const h = container.clientHeight;
@@ -1404,6 +1434,7 @@ export function createSoilMap(opts) {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
+    applyViewOffset();
     camera.updateProjectionMatrix();
     if (composer) composer.setSize(w, h);
   }
@@ -1481,6 +1512,8 @@ export function createSoilMap(opts) {
     focusRegion,
     focusSites,
     resetView,
+    setZoom,
+    setPan,
     setRotateSpeed: function (value) {
       const v = Number(value);
       rotateSpeed = Number.isFinite(v) ? Math.max(0, Math.min(3, v)) : 0.34;

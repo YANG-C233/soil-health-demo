@@ -748,17 +748,33 @@ _LOGIN_MAP_TEMPLATE = r"""<!DOCTYPE html>
 <style>
 html, body {
   margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-  background: radial-gradient(1200px 700px at 50% 42%, #07374a 0%, #041a27 46%, #020a10 100%);
+  background: transparent;
   font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
   color: #d7f3ff;
 }
 #login-map {
   position: relative; width: 100%; height: 100%; overflow: hidden;
-  border-radius: 12px; border: 1px solid rgba(56,189,248,.28);
-  box-shadow: 0 0 32px rgba(0,229,255,.12), inset 0 0 50px rgba(0,180,255,.08);
-  background: radial-gradient(900px 560px at 50% 52%, #073447 0%, #041722 48%, #020a10 100%);
+  border-radius: 0; border: 0; box-shadow: none;
+  background: transparent;
 }
 #map3d { position: absolute; inset: 0; }
+#login-map::after {
+  content: ""; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  background: radial-gradient(ellipse 90% 88% at 50% 50%, rgba(6,24,35,0) 50%, rgba(6,24,35,.38) 70%, rgba(6,24,35,.84) 88%, rgb(6,24,35) 100%);
+}
+#mapSizeControl {
+  position: absolute; top: 72px; left: 28px; z-index: 20; pointer-events: auto;
+  display: flex; align-items: center; gap: 9px; padding: 8px 12px;
+  border-radius: 8px; border: 1px solid rgba(56,189,248,.3);
+  background: rgba(4,26,38,.82); box-shadow: 0 8px 24px rgba(0,0,0,.3);
+  backdrop-filter: blur(10px); font-size: 11px; color: #a5f3fc;
+}
+#mapSizeControl .ms-label { color: #7fa9bd; white-space: nowrap; }
+#mapSizeControl input[type="range"] { width: 130px; margin: 0; accent-color: #22d3ee; cursor: pointer; }
+#mapSizeControl .ms-value {
+  width: 38px; text-align: right; color: #a5f3fc;
+  font-family: "Bahnschrift", "Segoe UI", sans-serif;
+}
 .map-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 3; }
 .region-label {
   position: absolute; transform: translate(-50%,-100%);
@@ -853,11 +869,17 @@ html, body {
   padding: 4px 8px; border-radius: 4px; font-size: 10px; color: #5f8498;
   background: rgba(2,16,26,.55); border: 1px solid rgba(56,189,248,.14);
 }
+.map-stats, .map-controls, .map-legend, .map-hint { display: none; }
 .empty { display: flex; align-items: center; justify-content: center; height: 100%; color: #6f9cb1; font-size: 14px; }
 </style>
 </head>
 <body>
 <div id="login-map">
+  <div id="mapSizeControl">
+    <span class="ms-label">地图缩放</span>
+    <input id="mapSizeRange" type="range" min="30" max="120" step="1" value="68" />
+    <span class="ms-value" id="mapSizeValue">68%</span>
+  </div>
   <div id="map3d"></div>
   <div id="mapLabels" class="map-labels"></div>
   <div id="mapTip" class="map-tip"></div>
@@ -872,8 +894,8 @@ html, body {
   </div>
   <div class="map-controls" id="mapControls">
     <span class="mc-label">旋转速度</span>
-    <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="17" />
-    <span class="mc-value" id="rotateSpeedVal">17%</span>
+    <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="52" />
+    <span class="mc-value" id="rotateSpeedVal">52%</span>
     <button id="rotateToggle" type="button">暂停</button>
   </div>
   <div class="map-legend">
@@ -923,6 +945,7 @@ var SITES = __SITES_JSON__;
       terrainTexture: "__TERRAIN_TEX__",
       maskTexture: "__MASK_TEX__",
       coastTexture: "__COAST_TEX__",
+      enableZoom: false,
       onSelectSite: function (id) {
         selectedSite = selectedSite === id ? null : id;
         applyState();
@@ -932,10 +955,26 @@ var SITES = __SITES_JSON__;
         applyState();
       }
     });
+    applyMapSize();
+    if (map && map.setPan) map.setPan(0.19, 0);
     applyState();
   } else {
     $('map3d').innerHTML = '<div class="empty">三维地图组件未加载，请确认 assets/soil_map_three.bundle.js 存在</div>';
     $('mapControls').style.display = 'none';
+  }
+
+  var mapSizeRangeEl = $('mapSizeRange');
+  function applyMapSize() {
+    var el = $('mapSizeRange');
+    if (!el) return;
+    var value = parseFloat(el.value);
+    if (!isFinite(value)) value = 68;
+    if (map && map.setZoom) map.setZoom(value / 100);
+    if ($('mapSizeValue')) $('mapSizeValue').textContent = Math.round(value) + '%';
+  }
+  if (mapSizeRangeEl) {
+    mapSizeRangeEl.addEventListener('input', applyMapSize);
+    mapSizeRangeEl.addEventListener('change', applyMapSize);
   }
 
   var rotateSpeedEl = $('rotateSpeed');
@@ -945,7 +984,7 @@ var SITES = __SITES_JSON__;
   function applyRotateSpeed() {
     if (!rotateSpeedEl) return;
     var value = parseFloat(rotateSpeedEl.value);
-    if (!isFinite(value)) value = 17;
+    if (!isFinite(value)) value = 52;
     if (map && map.setRotateSpeed) map.setRotateSpeed(value / 50);
     if (rotateSpeedValEl) rotateSpeedValEl.textContent = Math.round(value) + '%';
   }
@@ -1254,9 +1293,12 @@ html, body {
   background: radial-gradient(circle, transparent 0%, transparent 58%, rgba(34,211,238,.05) 59%, transparent 60%, transparent 67%, rgba(34,211,238,.04) 68%, transparent 69%);
 }
 .topbar {
-  position: relative; height: 78px; padding: 0 330px 0 26px; display: flex;
+  position: relative; height: 78px; padding: 0 330px 0 140px; display: flex;
   align-items: center; justify-content: space-between; z-index: 6;
 }
+@media (max-width: 1400px) { .topbar { padding-left: 165px; } }
+@media (max-width: 1100px) { .topbar { padding-left: 215px; } }
+@media (max-width: 900px) { .topbar { padding-left: 255px; } }
 .top-left, .top-right { display: flex; align-items: center; gap: 12px; font-size: 13px; color: #8fb9cd; }
 .top-left .dot {
   width: 7px; height: 7px; border-radius: 50%; background: #34d399;
@@ -1710,9 +1752,103 @@ html, body {
 #multiTitle { font-size: 14px; color: #a5f3fc; font-weight: 700; letter-spacing: .5px; }
 #multiChart { flex: 1; min-height: 0; width: 100%; }
 .empty { display: flex; align-items: center; justify-content: center; height: 100%; color: #6f9cb1; font-size: 14px; }
+
+@keyframes dashMapReveal {
+  0% { opacity: 0; transform: scale(1.07); filter: brightness(.4) saturate(.72); }
+  55% { opacity: 1; }
+  100% { opacity: 1; transform: scale(1); filter: brightness(1) saturate(1); }
+}
+@keyframes dashSideLeft {
+  0% { opacity: 0; transform: translateX(-118%) scale(.97); }
+  58% { opacity: 1; transform: translateX(2.4%) scale(1.006); }
+  78% { transform: translateX(-1.1%) scale(1); }
+  100% { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes dashSideRight {
+  0% { opacity: 0; transform: translateX(118%) scale(.97); }
+  58% { opacity: 1; transform: translateX(-2.4%) scale(1.006); }
+  78% { transform: translateX(1.1%) scale(1); }
+  100% { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes dashTopIn {
+  0% { opacity: 0; transform: translateY(-14px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes dashCenterIn {
+  0% { opacity: 0; transform: translateY(16px) scale(.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes dashFadeIn {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+body.is-preparing .map-bg .map-stage {
+  opacity: 0; transform: scale(1.07); filter: brightness(.4) saturate(.72);
+  transform-origin: 50% 50%;
+}
+body.is-preparing .topbar { opacity: 0; transform: translateY(-14px); }
+body.is-preparing .left { opacity: 0; transform: translateX(-118%) scale(.97); pointer-events: none; }
+body.is-preparing .right { opacity: 0; transform: translateX(118%) scale(.97); pointer-events: none; }
+body.is-preparing .center > * { opacity: 0; transform: translateY(16px) scale(.985); }
+body.is-preparing .map-bg .map-controls,
+body.is-preparing .map-bg .map-legend,
+body.is-preparing .map-bg .map-hint { opacity: 0; }
+body.is-entering .map-bg .map-stage {
+  transform-origin: 50% 50%; will-change: transform, opacity, filter;
+  animation: dashMapReveal 1.35s cubic-bezier(.16,1,.3,1) both;
+}
+body.is-entering .topbar {
+  animation: dashTopIn .85s cubic-bezier(.16,1,.3,1) .08s both;
+}
+body.is-entering .left {
+  pointer-events: none; will-change: transform, opacity;
+  animation: dashSideLeft 1.05s cubic-bezier(.16,1,.3,1) .28s both;
+}
+body.is-entering .right {
+  pointer-events: none; will-change: transform, opacity;
+  animation: dashSideRight 1.05s cubic-bezier(.16,1,.3,1) .36s both;
+}
+body.is-entering .center > * {
+  animation: dashCenterIn .78s cubic-bezier(.16,1,.3,1) both;
+}
+body.is-entering .center > *:nth-child(1) { animation-delay: .32s; }
+body.is-entering .center > *:nth-child(2) { animation-delay: .38s; }
+body.is-entering .center > *:nth-child(3) { animation-delay: .44s; }
+body.is-entering .center > *:nth-child(4) { animation-delay: .50s; }
+body.is-entering .map-bg .map-controls,
+body.is-entering .map-bg .map-legend,
+body.is-entering .map-bg .map-hint {
+  animation: dashFadeIn .8s ease-out .5s both;
+}
+@media (prefers-reduced-motion: reduce) {
+  body.is-preparing .map-bg .map-stage,
+  body.is-preparing .topbar,
+  body.is-preparing .left,
+  body.is-preparing .right,
+  body.is-preparing .center > *,
+  body.is-preparing .map-bg .map-controls,
+  body.is-preparing .map-bg .map-legend,
+  body.is-preparing .map-bg .map-hint {
+    opacity: 1 !important; transform: none !important; filter: none !important;
+  }
+  body.is-entering .map-stage,
+  body.is-entering .topbar,
+  body.is-entering .left,
+  body.is-entering .right,
+  body.is-entering .center > *,
+  body.is-entering .map-bg .map-controls,
+  body.is-entering .map-bg .map-legend,
+  body.is-entering .map-bg .map-hint {
+    animation: none !important;
+  }
+  body.is-entering .left,
+  body.is-entering .right,
+  body.is-preparing .left,
+  body.is-preparing .right { pointer-events: auto; }
+}
 </style>
 </head>
-<body>
+<body class="__ENTER_CLASS__">
 <div id="stage">
   <header class="topbar">
     <div class="top-left">
@@ -1739,8 +1875,8 @@ html, body {
       <div class="map-depth"></div>
       <div class="map-controls" id="mapControls">
         <span class="mc-label">旋转速度</span>
-        <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="17" />
-        <span class="mc-value" id="rotateSpeedVal">17%</span>
+        <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="52" />
+        <span class="mc-value" id="rotateSpeedVal">52%</span>
         <button id="rotateToggle" type="button">暂停</button>
       </div>
     </div>
@@ -3015,6 +3151,7 @@ html, body {
       onSelectSite: function (id) { selectSite(id); },
       onSelectRegion: function (reg) { setRegion(reg); }
     });
+    if (soilMap && soilMap.setZoom) soilMap.setZoom(0.66);
   } else {
     $('map3d').innerHTML = '<div class="empty">三维地图组件未加载，请确认 assets/soil_map_three.bundle.js 存在</div>';
     $('mapControls').style.display = 'none';
@@ -3027,7 +3164,7 @@ html, body {
   function applyRotateSpeed() {
     if (!rotateSpeedEl) return;
     var value = parseFloat(rotateSpeedEl.value);
-    if (!isFinite(value)) value = 17;
+    if (!isFinite(value)) value = 52;
     if (soilMap && soilMap.setRotateSpeed) soilMap.setRotateSpeed(value / 50);
     if (rotateSpeedValEl) rotateSpeedValEl.textContent = Math.round(value) + '%';
   }
@@ -3375,6 +3512,19 @@ html, body {
   setupPanelEvents();
   setupQaPanel();
   renderAll();
+
+  if (document.body.classList.contains("is-preparing")) {
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        document.body.classList.remove("is-preparing");
+        document.body.classList.add("is-entering");
+        setTimeout(function () {
+          document.body.classList.remove("is-entering");
+        }, 1900);
+      });
+    });
+  }
+
 })();
 </script>
 </body>
@@ -3423,12 +3573,35 @@ _DASHBOARD_STREAMLIT_CSS = """
     border-color: #67e8f9 !important;
     box-shadow: 0 0 16px rgba(34, 211, 238, .45), inset 0 0 12px rgba(34, 211, 238, .2) !important;
 }
+.st-key-dash_logout {
+    position: fixed !important; top: 12px !important; left: 18px !important;
+    width: auto !important; max-width: none !important;
+    z-index: 999999 !important;
+    gap: 6px !important;
+}
+.st-key-dash_logout button {
+    background: rgba(3, 22, 32, .88) !important;
+    color: #fecaca !important;
+    border: 1px solid rgba(248, 113, 113, .45) !important;
+    border-radius: 8px !important;
+    padding: 5px 12px !important;
+    font-size: 12px !important;
+    min-height: 0 !important;
+    box-shadow: 0 0 14px rgba(248, 113, 113, .12) !important;
+}
+.st-key-dash_logout button:hover {
+    color: #ffffff !important;
+    border-color: #fca5a5 !important;
+    box-shadow: 0 0 16px rgba(248, 113, 113, .25) !important;
+}
 </style>
 """
 
 
 def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str = "") -> None:
+    enter_transition = bool(st.session_state.pop("dashboard_enter_transition", False))
     payload = build_dashboard_payload(df, username, motto)
+    payload["enterTransition"] = enter_transition
     photos: dict[str, list[str]] = {}
     try:
         if df is not None and not df.empty:
@@ -3496,6 +3669,7 @@ def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str 
         coast_uri = ""
     html_doc = (
         _DASHBOARD_TEMPLATE.replace("__SCRIPT_TAGS__", _dashboard_script_tags())
+        .replace("__ENTER_CLASS__", "is-preparing" if enter_transition else "")
         .replace("__GEO_JSON__", json.dumps(geo, ensure_ascii=False))
         .replace("__DATA_JSON__", json.dumps(payload, ensure_ascii=False))
         .replace("__DEM_JSON__", dem_json)
@@ -3504,6 +3678,14 @@ def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str 
         .replace("__COAST_TEX__", coast_uri)
     )
     st.markdown(_DASHBOARD_STREAMLIT_CSS, unsafe_allow_html=True)
+    with st.container(key="dash_logout", horizontal=True, gap="small", wrap=False):
+        if st.button("退出登录", key="dash_logout_btn", width="content"):
+            st.session_state["current_user"] = None
+            st.session_state["is_admin"] = False
+            st.session_state["selected_site"] = None
+            st.session_state["selected_sampling_date"] = None
+            st.session_state.pop("dashboard_enter_transition", None)
+            st.rerun()
     with st.container(key="dash_nav", horizontal=True, gap="small", wrap=False):
         st.button("总览大屏", key="dash_nav_dashboard", type="primary", width="content")
         if st.button("工作台", key="dash_nav_workbench", width="content"):
@@ -4423,6 +4605,41 @@ st.markdown(
 
 # ---------- 登录 / 注册页（含海南岛 3D 地图模块） ----------
 def render_auth_page() -> None:
+    st.markdown(
+        """
+        <style>
+        iframe[data-testid="stIFrame"] {
+            position: fixed !important;
+            inset: 0 !important;
+            width: 100vw !important;
+            height: 100vh !important;
+            z-index: 0 !important;
+            pointer-events: auto !important;
+            background: transparent !important;
+            border: 0 !important;
+        }
+        [data-testid="stMain"] {
+            overflow: hidden !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(iframe) {
+            position: relative !important;
+            z-index: 4 !important;
+        }
+        [data-testid="stHorizontalBlock"]:not(:has(iframe)) {
+            position: relative !important;
+            z-index: 6 !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(iframe) > [data-testid="stColumn"]:last-child {
+            position: relative !important;
+            z-index: 5 !important;
+            max-height: calc(100vh - 300px);
+            overflow-y: auto !important;
+            overflow-x: hidden !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     # 顶部品牌栏
     header_left, header_right = st.columns([1.2, 2.8])
     with header_left:
@@ -4464,6 +4681,7 @@ def render_auth_page() -> None:
                         st.session_state["current_user"] = user
                         st.session_state["view_mode"] = "dashboard"
                         st.session_state["is_admin"] = user.get("role") in ("admin", "reviewer")
+                        st.session_state["dashboard_enter_transition"] = True
                         st.session_state["flash_msg"] = (
                             f"欢迎回来，{user['username']}（{user['role']}）。"
                             + (f" 座右铭：{user.get('motto', '')}" if user.get("motto") else "")
