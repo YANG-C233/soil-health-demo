@@ -129,6 +129,28 @@ def get_llm_config() -> dict[str, str]:
     return cfg
 
 
+def get_llm_config_plain() -> dict[str, str]:
+    cfg = {
+        "api_key": os.environ.get("LLM_API_KEY", ""),
+        "base_url": os.environ.get("LLM_BASE_URL", "https://api.deepseek.com/v1/chat/completions"),
+        "model": os.environ.get("LLM_MODEL", "deepseek-chat"),
+    }
+    try:
+        import tomllib
+        secrets_path = Path(__file__).resolve().parent / ".streamlit" / "secrets.toml"
+        if secrets_path.exists():
+            data = tomllib.loads(secrets_path.read_text(encoding="utf-8"))
+            if data.get("LLM_API_KEY"):
+                cfg["api_key"] = str(data["LLM_API_KEY"])
+            if data.get("LLM_BASE_URL"):
+                cfg["base_url"] = str(data["LLM_BASE_URL"])
+            if data.get("LLM_MODEL"):
+                cfg["model"] = str(data["LLM_MODEL"])
+    except Exception:
+        pass
+    return cfg
+
+
 # ---------- 用户系统 ----------
 USER_FIELDS = ["username", "password_hash", "salt", "role", "motto", "created_at", "status"]
 
@@ -1463,8 +1485,127 @@ html, body {
 #floatSite { left: 28px; top: 104px; width: 560px; height: 770px; }
 #floatFilters { left: 600px; top: 100px; width: 760px; height: 500px; }
 #floatMulti { left: 600px; top: 110px; width: 760px; height: 600px; }
+#floatOpacity { left: 760px; top: 104px; width: 360px; height: 218px; }
 #floatFilters .float-body { display: flex; flex-direction: column; gap: 12px; overflow: auto; }
 .float-body.multi-float-body { display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+.opacity-body { display: flex; flex-direction: column; gap: 10px; }
+.opacity-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #a5f3fc; }
+.opacity-body input[type="range"] { width: 100%; accent-color: #22d3ee; }
+.opacity-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opacity-status { margin-left: auto; font-size: 10px; color: #6f9cb1; }
+/* 全屏地图背景 + 顶部固定悬浮侧窗 */
+.map-bg { position: absolute; inset: 0; z-index: 1; overflow: hidden; }
+.map-bg .map-stage {
+  position: absolute; inset: 0; border-radius: 0;
+  background: radial-gradient(70% 80% at 50% 55%, rgba(12,66,88,.22), rgba(2,10,16,0) 72%);
+}
+.map-bg .map-canvas { filter: blur(.35px) brightness(.92) saturate(.96); }
+.map-depth {
+  position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  background:
+    radial-gradient(circle at 50% 50%, transparent 38%, rgba(2,10,16,.28) 72%, rgba(2,10,16,.62) 100%),
+    linear-gradient(180deg, rgba(2,10,16,.5) 0%, transparent 18%, transparent 76%, rgba(2,10,16,.55) 100%);
+}
+.map-bg .map-controls { top: 250px; right: 430px; }
+.map-bg .map-legend { left: 430px; bottom: 146px; }
+.map-bg .map-hint { right: 430px; bottom: 146px; }
+#stage::before, #stage::after { z-index: 2; }
+.grid {
+  position: absolute; inset: 0; z-index: 10; height: auto; padding: 0;
+  display: block; pointer-events: none;
+}
+.left, .right {
+  position: absolute; top: 92px; bottom: 18px; z-index: 12;
+  pointer-events: auto;
+}
+.left { left: 22px; width: 372px; }
+.right { right: 22px; width: 388px; }
+.center {
+  position: absolute; left: 408px; right: 410px; top: 92px; bottom: 18px; z-index: 11;
+  display: flex; flex-direction: column; gap: 12px; pointer-events: none; min-height: 0;
+}
+.center > * { pointer-events: auto; }
+.center .region-tabs { margin-top: 0; }
+.timeline-bar {
+  flex: none; height: 52px; width: 100%; margin-top: auto; padding: 0 14px;
+  display: flex; align-items: center; gap: 12px;
+  border-radius: 8px; border: 1px solid rgba(56,189,248,.22);
+  background: linear-gradient(180deg, rgba(7,34,49,.82), rgba(3,18,28,.88));
+  backdrop-filter: blur(14px) saturate(1.1); -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  box-shadow: 0 12px 30px rgba(0,0,0,.3), inset 0 0 20px rgba(34,211,238,.05);
+  pointer-events: auto;
+}
+.timeline-play {
+  flex: none; width: 32px; height: 32px; border-radius: 8px; cursor: pointer;
+  color: #04121a; background: linear-gradient(180deg, #a5f3fc, #22d3ee);
+  border: 1px solid #67e8f9; font-size: 14px; font-weight: 700;
+}
+.timeline-play:hover { box-shadow: 0 0 14px rgba(34,211,238,.5); }
+.timeline-current { flex: none; width: 132px; display: flex; flex-direction: column; gap: 2px; }
+.timeline-label { font-size: 9px; letter-spacing: .8px; color: #6f9cb1; }
+.timeline-value { font-family: "Bahnschrift", "Segoe UI", sans-serif; font-size: 14px; color: #a5f3fc; }
+.timeline-slider-wrap { position: relative; flex: 1; height: 38px; display: flex; align-items: center; }
+#timelineRange { width: 100%; accent-color: #22d3ee; cursor: pointer; }
+.timeline-ticks {
+  position: absolute; left: 0; right: 0; top: 28px; pointer-events: none;
+  display: flex; justify-content: space-between; font-size: 8px; color: #5f8ca3;
+  font-family: "Bahnschrift", "Segoe UI", sans-serif;
+}
+.timeline-tick.active { color: #a5f3fc; }
+.timeline-reset {
+  flex: none; font-family: inherit; font-size: 10px; cursor: pointer;
+  color: #9fd0e3; background: rgba(8,40,56,.78); border: 1px solid rgba(56,189,248,.28);
+  border-radius: 4px; padding: 4px 8px;
+}
+.timeline-reset:hover { color: #fff; border-color: #22d3ee; }
+.left > .card, .right > .card {
+  flex: 1; backdrop-filter: blur(16px) saturate(1.15); -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  background: linear-gradient(180deg, rgb(7 34 49 / var(--side-alpha-top, .35)), rgb(3 16 26 / var(--side-alpha-bottom, .55)));
+  box-shadow: 0 18px 40px rgba(0,0,0,.38), inset 0 0 28px rgba(34,211,238,.08);
+}
+.kpi {
+  backdrop-filter: blur(14px) saturate(1.15); -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  background: linear-gradient(180deg, rgba(7,34,49,.84), rgba(3,16,26,.9));
+  box-shadow: 0 14px 34px rgba(0,0,0,.32), inset 0 0 22px rgba(34,211,238,.06);
+}
+.map-titlebar {
+  flex: none; height: 46px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between;
+  border-radius: 8px; border: 1px solid rgba(56,189,248,.22);
+  background: linear-gradient(180deg, rgba(7,34,49,.82), rgba(3,18,28,.88));
+  backdrop-filter: blur(14px) saturate(1.1); -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  box-shadow: 0 12px 30px rgba(0,0,0,.3), inset 0 0 20px rgba(34,211,238,.05);
+}
+.map-titlebar-title {
+  position: relative; padding-left: 10px; font-size: 14px; font-weight: 700;
+  letter-spacing: 1px; color: #c9f0ff;
+}
+.map-titlebar-title::before {
+  content: ""; position: absolute; left: 0; top: 2px; bottom: 2px; width: 3px;
+  border-radius: 2px; background: linear-gradient(180deg, #67e8f9, #0ea5e9);
+  box-shadow: 0 0 8px rgba(34,211,238,.8);
+}
+.topbar {
+  z-index: 30;
+  background: linear-gradient(180deg, rgba(2,10,16,.55), rgba(2,10,16,0) 100%);
+}
+.sm {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; gap: 1px; padding: 4px 6px;
+}
+.detail-metric {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; gap: 2px;
+}
+.sm-label, .detail-metric .dm-label { display: block; }
+.sm .metric-icon, .detail-metric .metric-icon { margin-bottom: 2px; }
+.metric-icon { display: inline-flex; flex: none; width: 42px; height: 42px; opacity: .95; }
+.metric-icon svg { display: block; width: 100%; height: 100%; }
+.metric-icon.mi-ph { color: #67e8f9; }
+.metric-icon.mi-al { color: #fbbf24; }
+.metric-icon.mi-health { color: #34d399; }
+.metric-icon.mi-cec { color: #a78bfa; }
+.metric-icon.mi-soc { color: #4ade80; }
+.metric-icon.mi-exal { color: #fb7185; }
 .panel-note { color: #6f9cb1; font-size: 11px; line-height: 1.6; }
 .filter-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .filter-group {
@@ -1512,6 +1653,14 @@ html, body {
   align-self: flex-start; color: #cfefff; background: rgba(5,28,40,.8);
   border: 1px solid rgba(56,189,248,.2);
 }
+.qa-badge {
+  display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px;
+  font-size: 9px; font-weight: 700; color: #04121a; background: linear-gradient(180deg,#a5f3fc,#22d3ee);
+  vertical-align: 1px;
+}
+.qa-loading { color: #7fa9bd; font-size: 11px; }
+.qa-sub { margin-top: 8px; font-size: 10px; color: #6f9cb1; }
+.qa-msg code { padding: 1px 4px; border-radius: 3px; background: rgba(34,211,238,.12); color: #a5f3fc; }
 .qa-quick { display: flex; flex-wrap: wrap; gap: 8px; }
 .qa-quick button { font-size: 11px; }
 .qa-form { display: flex; gap: 10px; }
@@ -1582,6 +1731,29 @@ html, body {
       <span class="clock" id="clock">--:--:--</span>
     </div>
   </header>
+  <div class="map-bg" id="mapBg">
+    <div class="map-stage">
+      <div id="map3d" class="map-canvas"></div>
+      <div id="mapLabels" class="map-labels"></div>
+      <div id="mapTip" class="map-tip"></div>
+      <div class="map-depth"></div>
+      <div class="map-controls" id="mapControls">
+        <span class="mc-label">旋转速度</span>
+        <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="17" />
+        <span class="mc-value" id="rotateSpeedVal">17%</span>
+        <button id="rotateToggle" type="button">暂停</button>
+      </div>
+    </div>
+    <div class="map-legend">
+      <span><i class="lg-dot" style="background:#ef4444"></i>pH&lt;4.5</span>
+      <span><i class="lg-dot" style="background:#f59e0b"></i>4.5-5.0</span>
+      <span><i class="lg-dot" style="background:#eab308"></i>5.0-5.5</span>
+      <span><i class="lg-dot" style="background:#22c55e"></i>5.5-6.0</span>
+      <span><i class="lg-dot" style="background:#14b8a6"></i>≥6.0</span>
+      <span>圆点 = 样点 · 地形 = SRTM 真实海拔</span>
+    </div>
+    <div class="map-hint">点击样点飞行聚焦 · 拖拽旋转 · 滚轮缩放</div>
+  </div>
   <main class="grid">
     <section class="col left">
       <div class="card">
@@ -1605,37 +1777,28 @@ html, body {
         <div class="kpi"><div class="kpi-label">平均铝饱和度</div><div class="kpi-value" id="kpiAl">--</div><div class="kpi-unit">%</div></div>
         <div class="kpi"><div class="kpi-label">平均健康评分</div><div class="kpi-value" id="kpiHealth">--</div><div class="kpi-unit">分</div></div>
       </div>
-      <div class="card map-card">
-        <div class="card-head">
-          <span>海南岛真实地貌与土壤健康三维分布</span>
-          <span class="map-tools">
-            <button class="tool-btn" data-open-float="filters">筛选</button>
-            <button class="tool-btn" data-open-float="qa">问答</button>
-            <button class="tool-btn" data-open-float="siteDetail">详情</button>
-            <button class="tool-btn" data-open-float="multi">多期</button>
-            <span class="tag">3D TERRAIN</span>
-          </span>
+      <div class="map-titlebar">
+        <span class="map-titlebar-title">海南岛真实地貌与土壤健康三维分布</span>
+        <span class="map-tools">
+          <button class="tool-btn" data-open-float="filters">筛选</button>
+          <button class="tool-btn" data-open-float="qa">问答</button>
+          <button class="tool-btn" data-open-float="siteDetail">详情</button>
+          <button class="tool-btn" data-open-float="multi">多期</button>
+          <button class="tool-btn" data-open-float="opacity" title="窗口透明度">透明</button>
+          <span class="tag">3D TERRAIN</span>
+        </span>
+      </div>
+      <div class="timeline-bar">
+        <button class="timeline-play" id="timelinePlay" type="button" title="播放时间轴">▶</button>
+        <div class="timeline-current">
+          <span class="timeline-label">时间轴 · 累计</span>
+          <span class="timeline-value" id="timelineValue">全部时期</span>
         </div>
-        <div class="map-stage">
-          <div id="map3d" class="map-canvas"></div>
-          <div id="mapLabels" class="map-labels"></div>
-          <div id="mapTip" class="map-tip"></div>
-          <div class="map-controls" id="mapControls">
-            <span class="mc-label">旋转速度</span>
-            <input id="rotateSpeed" type="range" min="0" max="100" step="1" value="17" />
-            <span class="mc-value" id="rotateSpeedVal">17%</span>
-            <button id="rotateToggle" type="button">暂停</button>
-          </div>
+        <div class="timeline-slider-wrap">
+          <input id="timelineRange" type="range" min="0" max="0" step="1" value="0" />
+          <div class="timeline-ticks" id="timelineTicks"></div>
         </div>
-        <div class="map-legend">
-          <span><i class="lg-dot" style="background:#ef4444"></i>pH&lt;4.5</span>
-          <span><i class="lg-dot" style="background:#f59e0b"></i>4.5-5.0</span>
-          <span><i class="lg-dot" style="background:#eab308"></i>5.0-5.5</span>
-          <span><i class="lg-dot" style="background:#22c55e"></i>5.5-6.0</span>
-          <span><i class="lg-dot" style="background:#14b8a6"></i>≥6.0</span>
-          <span>圆点 = 样点 · 地形 = SRTM 真实海拔</span>
-        </div>
-        <div class="map-hint">拖拽旋转 · 滚轮缩放 · 点击样点</div>
+        <button class="timeline-reset" id="timelineReset" type="button">全部</button>
       </div>
       <div class="region-tabs" id="regionTabs"></div>
     </section>
@@ -1734,6 +1897,25 @@ html, body {
       <div id="multiChart"></div>
     </div>
   </div>
+  <div id="floatOpacity" class="float-panel">
+    <div class="float-head" data-drag-handle="floatOpacity" title="拖动标题栏移动">
+      <span class="float-title">窗口透明度</span>
+      <button class="float-close" type="button" data-close-float="opacity">×</button>
+    </div>
+    <div class="float-body opacity-body">
+      <div class="opacity-row">
+        <span>左右侧边窗口</span>
+        <span id="opacityValue">35% / 55%</span>
+      </div>
+      <input id="sideAlphaRange" type="range" min="5" max="90" step="1" value="35" />
+      <div class="panel-note">数值越小越透明；设置会保存到当前浏览器。</div>
+      <div class="opacity-actions">
+        <button id="opacitySave" class="primary-btn" type="button">保存</button>
+        <button id="opacityReset" class="ghost-btn" type="button">恢复默认</button>
+        <span id="opacityStatus" class="opacity-status"></span>
+      </div>
+    </div>
+  </div>
   <div id="floatQa" class="float-panel">
     <div class="float-head" data-drag-handle="floatQa" title="拖动标题栏移动">
       <span class="float-title">智能问答</span>
@@ -1741,7 +1923,7 @@ html, body {
     </div>
     <div class="float-body qa-float-body">
       <div id="qaMessages" class="qa-messages"></div>
-      <div class="panel-note">本地实时统计问答，基于全库数据。复杂问题可在工作台使用大模型问答。</div>
+      <div class="panel-note" id="qaModeNote">本地实时统计问答，基于全库数据。</div>
       <div id="qaQuick" class="qa-quick"></div>
       <form id="qaForm" class="qa-form">
         <input id="qaInput" type="text" autocomplete="off" placeholder="例如：五指山的平均pH是多少 / S0059的详情 / 哪些样点有多期采样时间" />
@@ -1762,6 +1944,7 @@ html, body {
   'use strict';
 
   var DATA = __DATA_JSON__;
+  var QA_API = DATA.qaApi || { enabled: false };
   var GEO = __GEO_JSON__;
   var DEM = __DEM_JSON__;
   var $ = function (id) { return document.getElementById(id); };
@@ -1814,11 +1997,16 @@ html, body {
   var allDates = uniq(records.map(function (r) { return r.date; }).filter(Boolean)).sort();
   var allLanduse = uniq(records.map(function (r) { return r.landuse; }).filter(Boolean)).sort();
   var allMethods = uniq(records.map(function (r) { return r.method; }).filter(Boolean)).sort();
+  var timelineYears = uniq(records.map(function (r) { return String(r.date || "").slice(0, 4); }).filter(Boolean)).sort();
 
   var defaultFilters = function () {
     return { regions: [], landuse: [], methods: [], dates: [], latestOnly: false, phMin: 3.0, phMax: 8.0, depthMax: 100 };
   };
-  var state = { region: null, site: null, filters: defaultFilters() };
+  var state = {
+    region: null, site: null, filters: defaultFilters(),
+    timelineIndex: timelineYears.length ? timelineYears.length - 1 : 0,
+    timelinePlaying: false, timelineTimer: null, qaHighlight: []
+  };
   var chartMulti = null;
   var floatZ = 50;
   if (sites.length) {
@@ -1834,11 +2022,13 @@ html, body {
 
   function applyFilters() {
     var f = state.filters;
+    var cutoffYear = timelineYears[state.timelineIndex] || "";
     var list = records.filter(function (r) {
       if (f.regions.length && f.regions.indexOf(r.region) < 0) return false;
       if (f.landuse.length && f.landuse.indexOf(r.landuse) < 0) return false;
       if (f.methods.length && f.methods.indexOf(r.method) < 0) return false;
       if (f.dates.length && f.dates.indexOf(r.date) < 0) return false;
+      if (cutoffYear && String(r.date || "").slice(0, 4) > cutoffYear) return false;
       if (r.ph !== null && r.ph !== undefined && (r.ph < f.phMin || r.ph > f.phMax)) return false;
       if (r.depthTop !== null && r.depthTop !== undefined && r.depthTop > f.depthMax) return false;
       return true;
@@ -1860,6 +2050,155 @@ html, body {
     }
     renderAll();
     syncFilterPanel();
+    updateTimelineUI();
+  }
+
+  function stopTimeline() {
+    if (state.timelineTimer) {
+      clearInterval(state.timelineTimer);
+      state.timelineTimer = null;
+    }
+    state.timelinePlaying = false;
+    if ($("timelinePlay")) {
+      $("timelinePlay").textContent = "▶";
+      $("timelinePlay").classList.remove("playing");
+    }
+  }
+
+  function updateTimelineUI() {
+    var range = $("timelineRange");
+    if (!range) return;
+    var last = Math.max(0, timelineYears.length - 1);
+    var idx = Math.max(0, Math.min(last, state.timelineIndex));
+    range.max = String(last);
+    range.value = String(idx);
+    if ($("timelineValue")) {
+      $("timelineValue").textContent =
+        timelineYears.length && idx < last ? "截至 " + timelineYears[idx] : "全部时期";
+    }
+    var ticks = $("timelineTicks");
+    if (ticks) {
+      Array.prototype.forEach.call(ticks.querySelectorAll(".timeline-tick"), function (tick) {
+        tick.classList.toggle("active", Number(tick.getAttribute("data-index")) === idx);
+      });
+    }
+    if ($("timelinePlay")) {
+      $("timelinePlay").textContent = state.timelinePlaying ? "❚❚" : "▶";
+      $("timelinePlay").classList.toggle("playing", state.timelinePlaying);
+      $("timelinePlay").disabled = !timelineYears.length;
+    }
+  }
+
+  function toggleTimelinePlay() {
+    if (state.timelinePlaying) {
+      stopTimeline();
+      updateTimelineUI();
+      return;
+    }
+    if (!timelineYears.length) return;
+    var last = timelineYears.length - 1;
+    if (state.timelineIndex >= last) {
+      state.timelineIndex = 0;
+      applyFilters();
+    }
+    state.timelinePlaying = true;
+    updateTimelineUI();
+    state.timelineTimer = setInterval(function () {
+      if (state.timelineIndex >= last) {
+        stopTimeline();
+        updateTimelineUI();
+        return;
+      }
+      state.timelineIndex += 1;
+      applyFilters();
+      if (state.timelineIndex >= last) {
+        stopTimeline();
+        updateTimelineUI();
+      }
+    }, 900);
+  }
+
+  function buildTimelineUI() {
+    var range = $("timelineRange");
+    if (!range) return;
+    range.max = String(Math.max(0, timelineYears.length - 1));
+    range.value = String(state.timelineIndex);
+    if ($("timelineTicks")) {
+      $("timelineTicks").innerHTML = timelineYears.map(function (year, idx) {
+        return '<span class="timeline-tick" data-index="' + idx + '">' + esc(year) + "</span>";
+      }).join("");
+    }
+    range.addEventListener("input", function () {
+      stopTimeline();
+      state.timelineIndex = parseInt(range.value, 10) || 0;
+      applyFilters();
+    });
+    if ($("timelinePlay")) $("timelinePlay").addEventListener("click", toggleTimelinePlay);
+    if ($("timelineReset")) {
+      $("timelineReset").addEventListener("click", function () {
+        stopTimeline();
+        state.timelineIndex = Math.max(0, timelineYears.length - 1);
+        applyFilters();
+      });
+    }
+    updateTimelineUI();
+  }
+
+  var SIDE_ALPHA_DEFAULT = 0.35;
+  var SIDE_ALPHA_KEY = "soil-side-alpha-" + String(DATA.user || "guest");
+
+  function readSideAlpha() {
+    try {
+      var saved = JSON.parse(window.localStorage.getItem(SIDE_ALPHA_KEY) || "null");
+      if (saved && isFinite(Number(saved.top))) return Math.max(0.05, Math.min(0.9, Number(saved.top)));
+    } catch (e) {}
+    return null;
+  }
+
+  function saveSideAlpha(top, bottom) {
+    try {
+      window.localStorage.setItem(SIDE_ALPHA_KEY, JSON.stringify({ top: top, bottom: bottom }));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function applySideAlpha(top) {
+    top = Number(top);
+    if (!isFinite(top)) top = SIDE_ALPHA_DEFAULT;
+    top = Math.max(0.05, Math.min(0.9, top));
+    var bottom = Math.min(1, top + 0.20);
+    document.documentElement.style.setProperty("--side-alpha-top", top.toFixed(2));
+    document.documentElement.style.setProperty("--side-alpha-bottom", bottom.toFixed(2));
+    if ($("sideAlphaRange")) $("sideAlphaRange").value = String(Math.round(top * 100));
+    if ($("opacityValue")) $("opacityValue").textContent = Math.round(top * 100) + "% / " + Math.round(bottom * 100) + "%";
+    return { top: top, bottom: bottom };
+  }
+
+  function setupOpacitySettings() {
+    if (!$("sideAlphaRange")) return;
+    var saved = readSideAlpha();
+    applySideAlpha(saved === null ? SIDE_ALPHA_DEFAULT : saved);
+    if (saved !== null && $("opacityStatus")) $("opacityStatus").textContent = "已恢复上次保存";
+    $("sideAlphaRange").addEventListener("input", function () {
+      applySideAlpha(Number(this.value) / 100);
+      if ($("opacityStatus")) $("opacityStatus").textContent = "未保存";
+    });
+    if ($("opacitySave")) {
+      $("opacitySave").addEventListener("click", function () {
+        var current = applySideAlpha(Number($("sideAlphaRange").value) / 100);
+        var ok = saveSideAlpha(current.top, current.bottom);
+        if ($("opacityStatus")) $("opacityStatus").textContent = ok ? "已保存" : "保存失败";
+      });
+    }
+    if ($("opacityReset")) {
+      $("opacityReset").addEventListener("click", function () {
+        var current = applySideAlpha(SIDE_ALPHA_DEFAULT);
+        var ok = saveSideAlpha(current.top, current.bottom);
+        if ($("opacityStatus")) $("opacityStatus").textContent = ok ? "已恢复默认" : "保存失败";
+      });
+    }
   }
 
   function makeChecks(id, values, selected) {
@@ -1941,11 +2280,13 @@ html, body {
       });
     });
     $('filterApply').addEventListener('click', function () {
+      state.qaHighlight = [];
       state.filters = readFilterPanel();
       applyFilters();
       closeFloat('filters');
     });
     $('filterReset').addEventListener('click', function () {
+      state.qaHighlight = [];
       state.filters = defaultFilters();
       applyFilters();
       closeFloat('filters');
@@ -1954,6 +2295,7 @@ html, body {
   }
 
   var qaHistory = [];
+  var qaLastAction = null;
   var qaPanelReady = false;
   var qaQuickQuestions = [
     "数据库总体酸度情况怎么样",
@@ -2026,6 +2368,7 @@ html, body {
   function qaAnswer(question) {
     var q = String(question || "").trim();
     if (!q) return "请输入您想查询的土壤问题。";
+    qaLastAction = null;
     var scope = questionScope(q);
     var qMetric = parseQaMetric(q);
 
@@ -2054,6 +2397,7 @@ html, body {
       if (!multi.length) return "当前数据库中每个样点只有 1 个采样时间，尚未形成多期时间序列。";
       multi.sort(function (a, b) { return (b.dates - a.dates) || a.site.localeCompare(b.site); });
       var maxDates = Math.max.apply(null, multi.map(function (m) { return m.dates; }));
+      qaLastAction = { type: "sites", sites: multi.map(function (m) { return m.site; }) };
       return "<b>当前库中共有 " + multi.length + " 个样点包含多期采样时间，最多 " + maxDates + " 期。</b>" +
         qaTable(multi, [
           { key: "site", label: "样点" }, { key: "dates", label: "期数" },
@@ -2074,6 +2418,7 @@ html, body {
       });
       var dates = uniq(rows.map(function (r) { return r.date; }).filter(Boolean)).sort();
       var first = rows[0];
+      qaLastAction = { type: "site", site: sid };
       return "<b>样点 " + esc(sid) + "</b>（" + esc(first.region) + " · " + esc(first.landuse) +
         " · 母质：" + esc(first.parent) + "）<br>" +
         "- 采样期数：" + dates.length + " 期（" + esc(dates.join("、")) + "）<br>" +
@@ -2095,6 +2440,10 @@ html, body {
       var meanAl = mean(target.map(function (r) { return r.al; }));
       var highAl = target.filter(function (r) { return r.al !== null && r.al > 23.5; }).length;
       var lowPh = target.filter(function (r) { return r.ph !== null && r.ph < 4.5; }).length;
+      var riskIds = uniq(target.filter(function (r) {
+        return (r.ph !== null && r.ph < 4.5) || (r.al !== null && r.al > 23.5);
+      }).map(function (r) { return r.site; }));
+      if (riskIds.length) qaLastAction = { type: "sites", sites: riskIds };
       return "<b>" + esc(scope.scopeLabel) + "酸化治理与改良建议</b>（记录 " + target.length + " 条）<br>" +
         "- 当前均值：pH " + fmt(meanPh, 2) + "，铝饱和度 " + fmt(meanAl, 1) + "%；pH < 4.5 记录 " + lowPh +
         " 条，铝饱和度 > 23.5% 记录 " + highAl + " 条。<br>" +
@@ -2119,6 +2468,7 @@ html, body {
       hit.sort(function (a, b) {
         return isGt ? (b[info.field] - a[info.field]) : (a[info.field] - b[info.field]);
       });
+      qaLastAction = { type: "sites", sites: uniq(hit.map(function (r) { return r.site; })) };
       return "在<b>" + esc(scope.scopeLabel) + "</b>中，<b>" + info.label + (isGt ? " > " : " < ") +
         val + info.unit + "</b> 的记录有 <b>" + hit.length + "</b> 条，涉及 <b>" +
         uniq(hit.map(function (r) { return r.site; })).length + "</b> 个样点。" +
@@ -2133,6 +2483,12 @@ html, body {
     if (qMetric && /平均|均值|多少/.test(q) && (scope.regions.length || scope.landuse.length)) {
       var info2 = metricInfo(qMetric);
       var target2 = scope.records.length ? scope.records : records;
+      var targetSiteIds = uniq(target2.map(function (r) { return r.site; }));
+      if (scope.regions.length === 1) {
+        qaLastAction = { type: "region", region: scope.regions[0], sites: targetSiteIds };
+      } else {
+        qaLastAction = { type: "sites", sites: targetSiteIds };
+      }
       return "在<b>" + esc(scope.scopeLabel) + "</b>中，" + info2.label + "平均值为 <b>" +
         fmt(mean(target2.map(function (r) { return r[info2.field]; })), info2.digits) + info2.unit +
         "</b>（记录 " + target2.length + " 条，样点 " +
@@ -2166,6 +2522,18 @@ html, body {
       var ascending = /最低|最小/.test(q);
       ranked.sort(function (a, b) { return ascending ? (a.value - b.value) : (b.value - a.value); });
       var top = ranked[0];
+      if (groupCol === "region") {
+        qaLastAction = {
+          type: "region",
+          region: top.name,
+          sites: uniq(groups[top.name].rows.map(function (r) { return r.site; }))
+        };
+      } else {
+        qaLastAction = {
+          type: "sites",
+          sites: uniq(groups[top.name].rows.map(function (r) { return r.site; }))
+        };
+      }
       return "按 <b>" + (groupCol === "region" ? "区域" : "土地利用") + "</b> 统计，<b>" +
         info3.label + "</b>均值" + (ascending ? "最低" : "最高") + "的是 <b>" + esc(top.name) +
         "</b>（" + fmt(top.value, info3.digits) + info3.unit + "）。" +
@@ -2180,6 +2548,7 @@ html, body {
 
     if (/总体|总览|概况|现状|多少|风险|酸/.test(q)) {
       var target4 = scope.records.length ? scope.records : records;
+      qaLastAction = { type: "reset" };
       var lowRatio = target4.length ? target4.filter(function (r) { return r.ph < 5.0; }).length / target4.length * 100 : 0;
       return "<b>" + esc(scope.scopeLabel) + "土壤健康总体概况</b><br>" +
         "- 记录数：" + target4.length + " 条，样点数：" +
@@ -2210,15 +2579,135 @@ html, body {
   }
 
   function qaAdd(role, html) {
-    qaHistory.push({ role: role, html: html });
+    var msg = { role: role, html: html };
+    qaHistory.push(msg);
     renderQaMessages();
+    return msg;
+  }
+
+  function markdownLite(text) {
+    var s = esc(String(text || ""));
+    s = s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>");
+    s = s.replace(/\n/g, "<br>");
+    return s;
+  }
+
+  function localQaTables(html) {
+    var box = document.createElement("div");
+    box.innerHTML = html || "";
+    var tables = box.querySelectorAll("table.qa-table");
+    if (!tables.length) return "";
+    return '<div class="qa-sub">本地统计表</div>' +
+      Array.prototype.map.call(tables, function (t) { return t.outerHTML; }).join("");
   }
 
   function askQa(question) {
     var q = String(question || "").trim();
     if (!q) return;
     qaAdd("user", esc(q));
-    qaAdd("assistant", qaAnswer(q));
+    qaLastAction = null;
+    var localHtml = qaAnswer(q);
+    applyQaAction(qaLastAction);
+    if (!QA_API || !QA_API.enabled || !QA_API.url) {
+      qaAdd("assistant", localHtml);
+      return;
+    }
+    var pending = qaAdd("assistant", '<span class="qa-loading">正在调用大模型 API，请稍候…</span>');
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = setTimeout(function () {
+      if (controller) controller.abort();
+    }, 30000);
+    fetch(QA_API.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: q, token: QA_API.token }),
+      signal: controller ? controller.signal : undefined
+    })
+      .then(function (resp) {
+        return resp.json().then(function (data) {
+          return { ok: resp.ok && data && data.ok, data: data || {} };
+        });
+      })
+      .then(function (result) {
+        clearTimeout(timer);
+        if (result.ok && result.data.answer) {
+          pending.html = '<span class="qa-badge">API</span>' +
+            markdownLite(result.data.answer) + localQaTables(localHtml);
+        } else {
+          pending.html = localHtml +
+            '<div class="panel-note">大模型 API 未返回有效回答，已回退本地规则。</div>';
+        }
+        renderQaMessages();
+      })
+      .catch(function () {
+        clearTimeout(timer);
+        pending.html = localHtml +
+          '<div class="panel-note">大模型 API 调用失败，已回退本地规则。</div>';
+        renderQaMessages();
+      });
+  }
+
+  function applyQaAction(action) {
+    if (!action) return;
+    if (action.type === "site") {
+      if (!siteById.has(action.site)) {
+        resetScopeForQa();
+      }
+      if (!siteById.has(action.site)) return;
+      state.site = action.site;
+      state.qaHighlight = [action.site];
+      renderAll();
+      if (soilMap && soilMap.focusSite) soilMap.focusSite(action.site);
+      return;
+    }
+    if (action.type === "sites") {
+      var wanted = action.sites || [];
+      var ids = (action.sites || []).filter(function (id) { return siteById.has(id); });
+      if (ids.length < wanted.length) {
+        resetScopeForQa();
+        ids = wanted.filter(function (id) { return siteById.has(id); });
+      }
+      state.qaHighlight = ids;
+      if (ids.length === 1) state.site = ids[0];
+      else if (state.site && ids.indexOf(state.site) < 0) state.site = null;
+      renderAll();
+      if (ids.length === 1) {
+        if (soilMap && soilMap.focusSite) soilMap.focusSite(ids[0]);
+      } else if (ids.length > 1 && soilMap && soilMap.focusSites) {
+        soilMap.focusSites(ids);
+      }
+      return;
+    }
+    if (action.type === "region") {
+      var regionWanted = action.sites || [];
+      var regionSites = sites.filter(function (s) { return s.region === action.region; })
+        .map(function (s) { return s.site; });
+      if (regionWanted.length && regionSites.length < regionWanted.length) {
+        resetScopeForQa();
+        regionSites = sites.filter(function (s) { return s.region === action.region; })
+          .map(function (s) { return s.site; });
+      }
+      state.qaHighlight = regionSites;
+      if (state.site && regionSites.indexOf(state.site) < 0) state.site = null;
+      renderAll();
+      if (soilMap && soilMap.focusRegion) soilMap.focusRegion(action.region);
+      return;
+    }
+    if (action.type === "reset") {
+      state.qaHighlight = [];
+      renderAll();
+      if (soilMap && soilMap.resetView) soilMap.resetView();
+    }
+  }
+
+  function resetScopeForQa() {
+    stopTimeline();
+    state.filters = defaultFilters();
+    state.timelineIndex = timelineYears.length ? timelineYears.length - 1 : 0;
+    state.qaHighlight = [];
+    applyFilters();
   }
 
   function setupQaPanel() {
@@ -2227,8 +2716,15 @@ html, body {
     if (!qaHistory.length) {
       qaHistory.push({
         role: "assistant",
-        html: "<b>智能问答已就绪</b><br>可以查询总体概况、区域均值、阈值样点、样点详情、多期样点和改良建议。"
+        html: QA_API && QA_API.enabled
+          ? "<b>智能问答已就绪</b><br>已接入大模型 API，并保留本地规则、统计表和地图联动。"
+          : "<b>智能问答已就绪</b><br>可以查询总体概况、区域均值、阈值样点、样点详情、多期样点和改良建议。"
       });
+    }
+    if ($("qaModeNote")) {
+      $("qaModeNote").textContent = QA_API && QA_API.enabled
+        ? "已接入大模型 API：输入问题由服务端模型回答，API Key 不会暴露到浏览器；地图联动与本地统计表仍会同步触发。"
+        : "本地实时统计问答，基于全库数据。未配置 LLM_API_KEY 时使用本地规则。";
     }
     $("qaQuick").innerHTML = qaQuickQuestions.map(function (q) {
       return '<button type="button" class="tool-btn" data-q="' + esc(q) + '">' + esc(q) + "</button>";
@@ -2260,12 +2756,12 @@ html, body {
     });
     var first = rows[0] || {};
     var metrics = [
-      ["pH", fmt(s.ph, 2), ""],
-      ["铝饱和度", fmt(s.al, 1), "%"],
-      ["健康评分", fmt(s.health, 1), "分"],
-      ["CEC", fmt(s.cec, 2), "cmol/kg"],
-      ["有机碳", fmt(s.soc, 1), "g/kg"],
-      ["交换性 Al", fmt(s.exAl, 2), "cmol/kg"]
+      ["pH", fmt(s.ph, 2), "", "ph"],
+      ["铝饱和度", fmt(s.al, 1), "%", "al"],
+      ["健康评分", fmt(s.health, 1), "分", "health"],
+      ["CEC", fmt(s.cec, 2), "cmol/kg", "cec"],
+      ["有机碳", fmt(s.soc, 1), "g/kg", "soc"],
+      ["交换性 Al", fmt(s.exAl, 2), "cmol/kg", "exAl"]
     ];
     var photos = PHOTOS[s.site] || [];
     var siteOptions = sites.slice().sort(function (a, b) {
@@ -2280,7 +2776,7 @@ html, body {
       s.dates.length + " 期 · 最新 " + esc(s.latest || "-") + "</div>" +
       '<select id="siteDetailSelect" class="site-select">' + siteOptions + "</select></div>" +
       '<div class="detail-metrics">' + metrics.map(function (it) {
-        return '<div class="detail-metric"><div class="dm-label">' + it[0] +
+        return '<div class="detail-metric">' + metricIcon(it[3]) + '<div class="dm-label">' + it[0] +
           '</div><div class="dm-value">' + it[1] +
           (it[2] ? "<small>" + it[2] + "</small>" : "") + "</div></div>";
       }).join("") + "</div>" +
@@ -2371,7 +2867,10 @@ html, body {
     el.style.zIndex = String(floatZ);
   }
 
-  var floatIds = { qa: "floatQa", siteDetail: "floatSite", filters: "floatFilters", multi: "floatMulti" };
+  var floatIds = {
+    qa: "floatQa", siteDetail: "floatSite", filters: "floatFilters",
+    multi: "floatMulti", opacity: "floatOpacity"
+  };
 
   function openFloat(name) {
     var el = $(floatIds[name] || "");
@@ -2444,12 +2943,27 @@ html, body {
     makeDraggable("floatSite");
     makeDraggable("floatFilters");
     makeDraggable("floatMulti");
+    makeDraggable("floatOpacity");
     document.addEventListener("keydown", function (ev) {
       if (ev.key !== "Escape") return;
       Object.keys(floatIds).forEach(function (name) { closeFloat(name); });
     });
     var metricSelect = $("multiMetric");
     if (metricSelect) metricSelect.addEventListener("change", function () { renderMultiChart(); });
+  }
+
+  var METRIC_ICONS = {
+    ph: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8c3.2 3.7 5.6 6.3 5.6 9.2a5.6 5.6 0 0 1-11.2 0c0-2.9 2.4-5.5 5.6-9.2Z"/><path d="M9.3 13.6a2.8 2.8 0 0 0 2.7 2.7"/></svg>',
+    al: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.4 21 19H3L12 3.4Z"/><path d="M12 9v4.2"/><circle cx="12" cy="16.2" r=".8" fill="currentColor" stroke="none"/></svg>',
+    health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 4.6a5.4 5.4 0 0 0-7.6 0L12 5.8l-1.2-1.2a5.4 5.4 0 1 0-7.6 7.6L12 21l8.8-8.8a5.4 5.4 0 0 0 0-7.6Z"/><path d="M4.5 12h3l1.4-2.8 2.8 5.6 1.5-2.8h6.3"/></svg>',
+    cec: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12L13 2Z"/></svg>',
+    soc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 3.5C10.5 3.5 4.5 8.7 4.5 16.5c0 2.2.8 3.5 1.1 4 5.8 0 14.4-2.3 14.4-17Z"/><path d="M4.5 20.5c2.8-5.7 6.8-8.8 11.6-10.7"/></svg>',
+    exAl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1.4"/><ellipse cx="12" cy="12" rx="9" ry="3.6"/><ellipse cx="12" cy="12" rx="9" ry="3.6" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="9" ry="3.6" transform="rotate(120 12 12)"/></svg>'
+  };
+
+  function metricIcon(key) {
+    var k = key || "";
+    return '<span class="metric-icon mi-' + String(k).toLowerCase() + '">' + (METRIC_ICONS[k] || "") + "</span>";
   }
 
   var phClass = function (ph) {
@@ -2660,7 +3174,9 @@ html, body {
       sites: sites,
       visibleSites: filteredSites(),
       selectedSite: state.site,
-      selectedRegion: state.region
+      selectedRegion: state.region,
+      photos: PHOTOS,
+      highlightSites: state.qaHighlight
     });
   }
 
@@ -2677,15 +3193,15 @@ html, body {
     $('siteTitle').textContent = s.site;
     $('siteSub').textContent = s.records + ' 条记录 · ' + s.dates.length + ' 个采样期次 · 最新 ' + (s.latest || '-');
     var items = [
-      ['pH', fmt(s.ph, 2), ''],
-      ['铝饱和度', fmt(s.al, 1), '%'],
-      ['健康评分', fmt(s.health, 1), '分'],
-      ['CEC', fmt(s.cec, 2), 'cmol/kg'],
-      ['有机碳', fmt(s.soc, 1), 'g/kg'],
-      ['交换性 Al', fmt(s.exAl, 2), 'cmol/kg']
+      ['pH', fmt(s.ph, 2), '', 'ph'],
+      ['铝饱和度', fmt(s.al, 1), '%', 'al'],
+      ['健康评分', fmt(s.health, 1), '分', 'health'],
+      ['CEC', fmt(s.cec, 2), 'cmol/kg', 'cec'],
+      ['有机碳', fmt(s.soc, 1), 'g/kg', 'soc'],
+      ['交换性 Al', fmt(s.exAl, 2), 'cmol/kg', 'exAl']
     ];
     $('siteMetrics').innerHTML = items.map(function (it) {
-      return '<div class="sm"><div class="sm-label">' + it[0] + '</div><div class="sm-value">' + it[1] +
+      return '<div class="sm">' + metricIcon(it[3]) + '<div class="sm-label">' + it[0] + '</div><div class="sm-value">' + it[1] +
         (it[2] ? '<small>' + it[2] + '</small>' : '') + '</div></div>';
     }).join('');
   }
@@ -2798,15 +3314,22 @@ html, body {
   }
 
   function setRegion(reg) {
+    state.qaHighlight = [];
     state.region = reg || null;
     state.filters.regions = reg ? [reg] : [];
     applyFilters();
+    if (soilMap) {
+      if (reg && soilMap.focusRegion) soilMap.focusRegion(reg);
+      else if (!reg && soilMap.resetView) soilMap.resetView();
+    }
   }
 
   function selectSite(id) {
     if (!siteById.has(id)) return;
+    state.qaHighlight = [];
     state.site = id;
     renderAll();
+    if (soilMap && soilMap.focusSite) soilMap.focusSite(id);
   }
 
   function renderAll() {
@@ -2847,6 +3370,8 @@ html, body {
   fit();
 
   buildFilterPanel();
+  buildTimelineUI();
+  setupOpacitySettings();
   setupPanelEvents();
   setupQaPanel();
   renderAll();
@@ -2926,6 +3451,17 @@ def render_dashboard_page(df: pd.DataFrame, username: str = "guest", motto: str 
     except Exception:
         photos = {}
     payload["photos"] = photos
+    try:
+        qa_port, qa_token = ensure_qa_api_server()
+        cfg = get_llm_config_plain()
+        api_key = str(cfg.get("api_key", "")).strip()
+        payload["qaApi"] = {
+            "enabled": bool(api_key) and api_key != "your_api_key_here",
+            "url": f"http://127.0.0.1:{qa_port}/api/qa",
+            "token": qa_token,
+        }
+    except Exception:
+        payload["qaApi"] = {"enabled": False, "url": "", "token": ""}
     try:
         geo = load_hainan_geojson()
     except Exception:
@@ -3027,7 +3563,10 @@ def extract_filters_from_question(question: str, df: pd.DataFrame) -> tuple[pd.D
 
 
 def call_llm_answer(question: str, data_summary: str) -> Optional[str]:
-    cfg = get_llm_config()
+    return call_llm_answer_with_config(question, data_summary, get_llm_config())
+
+
+def call_llm_answer_with_config(question: str, data_summary: str, cfg: dict[str, str]) -> Optional[str]:
     api_key = cfg.get("api_key", "").strip()
     if not api_key or api_key == "your_api_key_here":
         return None
@@ -3062,6 +3601,85 @@ def call_llm_answer(question: str, data_summary: str) -> Optional[str]:
         return result["choices"][0]["message"]["content"].strip()
     except Exception:
         return None
+
+
+@st.cache_resource
+def ensure_qa_api_server() -> tuple[int, str]:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    token = secrets.token_urlsafe(24)
+    data_path = DATA_PATH if DATA_PATH.is_absolute() else Path(__file__).resolve().parent / DATA_PATH
+
+    class QaApiHandler(BaseHTTPRequestHandler):
+        expected_token = token
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _cors_headers(self):
+            origin = self.headers.get("Origin")
+            self.send_header("Access-Control-Allow-Origin", origin if origin else "*")
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+
+        def _json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self._cors_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors_headers()
+            self.end_headers()
+
+        def do_POST(self):
+            if self.path != "/api/qa":
+                self._json(404, {"ok": False, "error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > 100_000:
+                    self._json(413, {"ok": False, "error": "invalid request size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not hmac.compare_digest(str(payload.get("token", "")), self.expected_token):
+                    self._json(403, {"ok": False, "error": "forbidden"})
+                    return
+                question = str(payload.get("question", "")).strip()[:2000]
+                if not question:
+                    self._json(400, {"ok": False, "error": "question required"})
+                    return
+                cfg = get_llm_config_plain()
+                api_key = str(cfg.get("api_key", "")).strip()
+                if not api_key or api_key == "your_api_key_here":
+                    self._json(503, {"ok": False, "error": "LLM_API_KEY not configured"})
+                    return
+                df = pd.read_parquet(data_path)
+                summary = build_data_summary_for_llm(df, question)
+                answer = call_llm_answer_with_config(question, summary, cfg)
+                if not answer:
+                    self._json(502, {"ok": False, "error": "LLM API call failed"})
+                    return
+                self._json(200, {"ok": True, "answer": answer})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)[:400]})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), QaApiHandler)
+    server.daemon_threads = True
+    port = int(server.server_address[1])
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.2},
+        daemon=True,
+    )
+    thread.start()
+    return port, token
 
 
 def local_smart_qa(question: str, df: pd.DataFrame) -> tuple[str, Optional[pd.DataFrame]]:

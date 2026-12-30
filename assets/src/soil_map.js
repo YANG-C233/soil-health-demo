@@ -192,7 +192,7 @@ export function createSoilMap(opts) {
     return null;
   }
 
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
   renderer.setClearColor(0x03101a, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -205,6 +205,8 @@ export function createSoilMap(opts) {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 100);
   camera.position.set(0, 6.7, 9.6);
+  const DEFAULT_CAMERA_POS = new THREE.Vector3(0, 6.7, 9.6);
+  const DEFAULT_CAMERA_TARGET = new THREE.Vector3(0, 1.1, 0);
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.target.set(0, 1.1, 0);
@@ -664,6 +666,7 @@ export function createSoilMap(opts) {
       });
     });
     updateSitePoints(currentVisibleSites);
+    updateHighlightSites();
     updateSelectedSite(currentSelectedSite, currentSites);
   }
 
@@ -681,6 +684,17 @@ export function createSoilMap(opts) {
   let currentVisibleSites = [];
   let currentSelectedSite = null;
   let currentSelectedRegion = null;
+  let currentHighlightSites = [];
+  let highlightPoints = null;
+  let cameraFly = null;
+  let photoBoard = null;
+  let photoBoardPhotoMaterial = null;
+  let photoBoardTexture = null;
+  let photoBoardSite = null;
+  let photoBoardUrl = null;
+  let photoBoardToken = 0;
+  let photoBoardRegion = null;
+  let photoBoardBaseY = 0;
   let hoveredSite = null;
   let screenSites = [];
   let selectedMarker = null;
@@ -851,6 +865,51 @@ export function createSoilMap(opts) {
     worldGroup.add(sitePoints);
   }
 
+  function updateHighlightSites() {
+    if (highlightPoints) {
+      worldGroup.remove(highlightPoints);
+      highlightPoints.geometry.dispose();
+      highlightPoints.material.dispose();
+      highlightPoints = null;
+    }
+    const siteLookup = new Map(currentSites.map((s) => [s.site, s]));
+    const positions = [];
+    currentHighlightSites.forEach((siteId) => {
+      const site = siteLookup.get(siteId);
+      if (!site) return;
+      const regionLift =
+        hoveredRegionName && normalizeRegion(site.region) === hoveredRegionName
+          ? REGION_HOVER_LIFT
+          : 0;
+      positions.push(
+        projection.x(site.lon),
+        terrainHeightAt(site.lon, site.lat) + 0.14 + regionLift,
+        -projection.y(site.lat)
+      );
+    });
+    if (sitePoints && sitePoints.material) {
+      sitePoints.material.opacity = positions.length ? 0.48 : 0.95;
+    }
+    if (!positions.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    highlightPoints = new THREE.Points(
+      geometry,
+      new THREE.PointsMaterial({
+        size: 0.68,
+        map: glowTex,
+        color: 0xc8f7ff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        alphaTest: 0.01
+      })
+    );
+    highlightPoints.userData.isSites = true;
+    worldGroup.add(highlightPoints);
+  }
+
   function updateSelectedSite(site, sites) {
     const selected = site ? sites.find((s) => s.site === site) : null;
     if (!selected) {
@@ -877,6 +936,124 @@ export function createSoilMap(opts) {
       '<span class="rl-dot" style="background:' + phColor(selected.ph) + '"></span>' +
       '<span class="rl-name">' + selected.site + ' · ' + selected.region + '</span>' +
       '<span class="rl-val">pH ' + (selected.ph == null ? '--' : Number(selected.ph).toFixed(2)) + '</span>';
+  }
+
+  function ensurePhotoBoard() {
+    if (photoBoard) return photoBoard;
+    const group = new THREE.Group();
+    const backing = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.22, 0.94),
+      new THREE.MeshBasicMaterial({
+        color: 0x031822,
+        transparent: true,
+        opacity: 0.92,
+        side: THREE.DoubleSide
+      })
+    );
+    group.add(backing);
+    photoBoardPhotoMaterial = new THREE.MeshBasicMaterial({
+      color: 0x052b38,
+      side: THREE.DoubleSide,
+      toneMapped: false
+    });
+    const photo = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.84), photoBoardPhotoMaterial);
+    photo.position.z = 0.012;
+    group.add(photo);
+    const frame = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.PlaneGeometry(1.25, 0.97)),
+      new THREE.LineBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.92 })
+    );
+    frame.position.z = 0.022;
+    group.add(frame);
+    const stem = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, -0.66, 0),
+        new THREE.Vector3(0, -0.46, 0)
+      ]),
+      new THREE.LineBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.65 })
+    );
+    group.add(stem);
+    group.visible = false;
+    worldGroup.add(group);
+    photoBoard = group;
+    return group;
+  }
+
+  function clearPhotoBoard() {
+    photoBoardToken += 1;
+    if (photoBoardTexture) {
+      photoBoardTexture.dispose();
+      photoBoardTexture = null;
+    }
+    if (photoBoardPhotoMaterial) {
+      photoBoardPhotoMaterial.map = null;
+      photoBoardPhotoMaterial.color.set(0x052b38);
+      photoBoardPhotoMaterial.needsUpdate = true;
+    }
+    if (photoBoard) photoBoard.visible = false;
+    photoBoardSite = null;
+    photoBoardUrl = null;
+    photoBoardRegion = null;
+    if (selectedLabel && currentSelectedSite) selectedLabel.style.display = 'block';
+  }
+
+  function updatePhotoBoard(selectedSite, photos) {
+    const list = selectedSite && photos ? photos[selectedSite] : null;
+    if (!list || !list.length) {
+      clearPhotoBoard();
+      return;
+    }
+    const selected = currentSites.find((s) => s.site === selectedSite);
+    if (!selected) {
+      clearPhotoBoard();
+      return;
+    }
+    ensurePhotoBoard();
+    const url = list[0];
+    const siteChanged = photoBoardSite !== selectedSite;
+    const urlChanged = photoBoardUrl !== url;
+    photoBoardBaseY = terrainHeightAt(selected.lon, selected.lat) + 0.66;
+    photoBoardRegion = normalizeRegion(selected.region);
+    photoBoard.position.set(
+      projection.x(selected.lon),
+      photoBoardBaseY,
+      -projection.y(selected.lat)
+    );
+    photoBoard.visible = true;
+    if (siteChanged || urlChanged) {
+      photoBoardSite = selectedSite;
+      photoBoardUrl = url;
+      photoBoardToken += 1;
+      const token = photoBoardToken;
+      if (photoBoardTexture) {
+        photoBoardTexture.dispose();
+        photoBoardTexture = null;
+      }
+      if (photoBoardPhotoMaterial) {
+        photoBoardPhotoMaterial.map = null;
+        photoBoardPhotoMaterial.color.set(0x052b38);
+        photoBoardPhotoMaterial.needsUpdate = true;
+      }
+      new THREE.TextureLoader().load(
+        url,
+        (tex) => {
+          if (token !== photoBoardToken) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+          photoBoardTexture = tex;
+          photoBoardPhotoMaterial.map = tex;
+          photoBoardPhotoMaterial.color.set(0xffffff);
+          photoBoardPhotoMaterial.needsUpdate = true;
+        },
+        undefined,
+        () => {
+          if (token === photoBoardToken) clearPhotoBoard();
+        }
+      );
+    }
   }
 
   function updateRegionLabels(stats, selectedRegion) {
@@ -920,11 +1097,39 @@ export function createSoilMap(opts) {
     });
   }
 
+  function photoBoardScreenRect(w, h) {
+    if (!photoBoard || !photoBoard.visible) return null;
+    photoBoard.updateMatrixWorld();
+    const corners = [
+      [-0.68, -0.55, 0],
+      [0.68, -0.55, 0],
+      [0.68, 0.55, 0],
+      [-0.68, 0.55, 0]
+    ];
+    let left = Infinity;
+    let right = -Infinity;
+    let top = Infinity;
+    let bottom = -Infinity;
+    corners.forEach((corner) => {
+      const p = new THREE.Vector3(corner[0], corner[1], corner[2])
+        .applyMatrix4(photoBoard.matrixWorld)
+        .project(camera);
+      const px = (p.x * 0.5 + 0.5) * w;
+      const py = (-p.y * 0.5 + 0.5) * h;
+      left = Math.min(left, px);
+      right = Math.max(right, px);
+      top = Math.min(top, py);
+      bottom = Math.max(bottom, py);
+    });
+    return { left, right, top, bottom };
+  }
+
   function updateOverlay() {
     const w = labelsEl.clientWidth;
     const h = labelsEl.clientHeight;
     const v = new THREE.Vector3();
     const stats = regionStats(currentSites);
+    const boardRect = photoBoardScreenRect(w, h);
     const selectedSiteObj = currentSelectedSite
       ? currentSites.find((s) => s.site === currentSelectedSite)
       : null;
@@ -940,9 +1145,21 @@ export function createSoilMap(opts) {
       const z = -projection.y(stat.lat);
       const regionLift = region === hoveredRegionName ? REGION_HOVER_LIFT : 0;
       v.set(x, terrainHeightAt(stat.lon, stat.lat) + 0.48 + regionLift, z).project(camera);
+      const px = (v.x * 0.5 + 0.5) * w;
+      const py = (-v.y * 0.5 + 0.5) * h;
+      if (
+        boardRect &&
+        px > boardRect.left - 18 &&
+        px < boardRect.right + 18 &&
+        py > boardRect.top - 18 &&
+        py < boardRect.bottom + 18
+      ) {
+        el.style.display = 'none';
+        return;
+      }
       el.style.display = '';
-      el.style.left = ((v.x * 0.5 + 0.5) * w).toFixed(1) + 'px';
-      el.style.top = ((-v.y * 0.5 + 0.5) * h).toFixed(1) + 'px';
+      el.style.left = px.toFixed(1) + 'px';
+      el.style.top = py.toFixed(1) + 'px';
     });
 
     if (currentSelectedSite) {
@@ -954,7 +1171,11 @@ export function createSoilMap(opts) {
           hoveredRegionName && normalizeRegion(selected.region) === hoveredRegionName
             ? REGION_HOVER_LIFT
             : 0;
-        v.set(x, terrainHeightAt(selected.lon, selected.lat) + 0.48 + regionLift, z).project(camera);
+        const labelY =
+          photoBoard && photoBoard.visible
+            ? photoBoardBaseY + regionLift + 0.53
+            : terrainHeightAt(selected.lon, selected.lat) + 0.48 + regionLift;
+        v.set(x, labelY, z).project(camera);
         selectedLabel.style.left = ((v.x * 0.5 + 0.5) * w).toFixed(1) + 'px';
         selectedLabel.style.top = ((-v.y * 0.5 + 0.5) * h).toFixed(1) + 'px';
       }
@@ -1031,6 +1252,7 @@ export function createSoilMap(opts) {
 
   let pointerDown = null;
   container.addEventListener('pointerdown', (e) => {
+    cameraFly = null;
     pointerDown = { x: e.clientX, y: e.clientY };
   });
   container.addEventListener('pointermove', (e) => {
@@ -1079,19 +1301,107 @@ export function createSoilMap(opts) {
     currentVisibleSites = data.visibleSites || currentSites;
     currentSelectedSite = data.selectedSite || null;
     currentSelectedRegion = data.selectedRegion || null;
+    currentHighlightSites = data.highlightSites || [];
     const stats = regionStats(currentSites);
 
     updateRegionStyles(stats, currentSelectedRegion);
     updateRegionLabels(stats, currentSelectedRegion);
     updateSitePoints(currentVisibleSites);
+    updateHighlightSites();
     updateSelectedSite(currentSelectedSite, currentSites);
+    updatePhotoBoard(currentSelectedSite, data.photos || {});
+  }
+
+  function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function cameraDirection() {
+    const dir = camera.position.clone().sub(controls.target);
+    if (dir.lengthSq() < 1e-6) dir.set(0, 0.5, 1);
+    if (dir.y < 0.35) dir.y = 0.35;
+    return dir.normalize();
+  }
+
+  function startCameraFly(toPosition, toTarget, duration) {
+    cameraFly = {
+      fromPosition: camera.position.clone(),
+      fromTarget: controls.target.clone(),
+      toPosition: toPosition.clone(),
+      toTarget: toTarget.clone(),
+      start: performance.now(),
+      duration: duration || 1150
+    };
+  }
+
+  function focusSite(siteId) {
+    const selected = currentSites.find((s) => s.site === siteId);
+    if (!selected) return false;
+    const x = projection.x(selected.lon);
+    const z = -projection.y(selected.lat);
+    const y = terrainHeightAt(selected.lon, selected.lat);
+    const boardLift = photoBoard && photoBoard.visible ? 0.55 : 0.2;
+    const target = new THREE.Vector3(x, y + boardLift, z);
+    startCameraFly(target.clone().add(cameraDirection().multiplyScalar(8.6)), target, 1150);
+    return true;
+  }
+
+  function focusRegion(region) {
+    const matches = currentSites.filter((s) => s.region === region);
+    if (!matches.length) return false;
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    matches.forEach((s) => {
+      x += projection.x(s.lon);
+      z += -projection.y(s.lat);
+      y += terrainHeightAt(s.lon, s.lat);
+    });
+    x /= matches.length;
+    y /= matches.length;
+    z /= matches.length;
+    const target = new THREE.Vector3(x, y + 0.35, z);
+    startCameraFly(target.clone().add(cameraDirection().multiplyScalar(11.2)), target, 1250);
+    return true;
+  }
+
+  function focusSites(siteIds) {
+    const ids = siteIds || [];
+    const matches = currentSites.filter((s) => ids.indexOf(s.site) >= 0);
+    if (!matches.length) return false;
+    if (matches.length === 1) return focusSite(matches[0].site);
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    matches.forEach((s) => {
+      x += projection.x(s.lon);
+      z += -projection.y(s.lat);
+      y += terrainHeightAt(s.lon, s.lat);
+    });
+    x /= matches.length;
+    y /= matches.length;
+    z /= matches.length;
+    let maxDist = 0;
+    matches.forEach((s) => {
+      const dx = projection.x(s.lon) - x;
+      const dz = -projection.y(s.lat) - z;
+      maxDist = Math.max(maxDist, Math.hypot(dx, dz));
+    });
+    const target = new THREE.Vector3(x, y + 0.35, z);
+    const distance = Math.max(9.0, Math.min(17.0, 7.2 + maxDist * 2.4));
+    startCameraFly(target.clone().add(cameraDirection().multiplyScalar(distance)), target, 1250);
+    return true;
+  }
+
+  function resetView(duration) {
+    startCameraFly(DEFAULT_CAMERA_POS.clone(), DEFAULT_CAMERA_TARGET.clone(), duration || 1200);
   }
 
   function resize() {
     const w = container.clientWidth;
     const h = container.clientHeight;
     if (!w || !h) return;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
@@ -1119,7 +1429,14 @@ export function createSoilMap(opts) {
     const t = clock.elapsedTime;
     waterUniforms.uTime.value = t;
     waterUniforms.uCameraPos.value.copy(camera.position);
-    controls.autoRotate = autoRotateEnabled && !hoverPaused;
+    if (cameraFly) {
+      const progress = Math.min(1, (performance.now() - cameraFly.start) / cameraFly.duration);
+      const eased = easeInOutCubic(progress);
+      camera.position.lerpVectors(cameraFly.fromPosition, cameraFly.toPosition, eased);
+      controls.target.lerpVectors(cameraFly.fromTarget, cameraFly.toTarget, eased);
+      if (progress >= 1) cameraFly = null;
+    }
+    controls.autoRotate = autoRotateEnabled && !hoverPaused && !cameraFly;
     controls.autoRotateSpeed = rotateSpeed;
     controls.update(delta);
     platform.rotation.y = t * 0.035;
@@ -1134,6 +1451,22 @@ export function createSoilMap(opts) {
       if (selectedOuter) selectedOuter.scale.setScalar(1 + pulse * 0.08);
     }
 
+    if (photoBoard && photoBoard.visible) {
+      const lift =
+        hoveredRegionName && photoBoardRegion === hoveredRegionName ? REGION_HOVER_LIFT : 0;
+      photoBoard.position.y = photoBoardBaseY + lift;
+      photoBoard.rotation.y = Math.atan2(
+        camera.position.x - photoBoard.position.x,
+        camera.position.z - photoBoard.position.z
+      );
+    }
+
+    if (highlightPoints) {
+      const pulse = 0.5 + 0.5 * Math.sin(t * 3.2);
+      highlightPoints.material.opacity = 0.72 + 0.23 * pulse;
+      highlightPoints.material.size = 0.62 + 0.1 * pulse;
+    }
+
     updateScreenSites();
     updateOverlay();
     composer.render();
@@ -1144,6 +1477,10 @@ export function createSoilMap(opts) {
   return {
     update,
     resize,
+    focusSite,
+    focusRegion,
+    focusSites,
+    resetView,
     setRotateSpeed: function (value) {
       const v = Number(value);
       rotateSpeed = Number.isFinite(v) ? Math.max(0, Math.min(3, v)) : 0.34;
